@@ -6,6 +6,17 @@ from .engine import MARKETS,FOCUS,FORMULA_VERSION,CATALOG_VERSION,expected_sessi
 from .runtime import cached,evidence,atomic
 
 
+def _invalidate_context(market,reason):
+    context=market.get('participation')
+    if not context:return
+    context.update(quality='stale',missing_reason=reason)
+    for name,fields in {'relative_strength':['value'],'equal_weight_proxy':['value'],
+                        'market_breadth':['advancing_share'],'turnover':['ratio'],
+                        'crypto':['oi_change_24h','funding_24h','spot_volume_ratio']}.items():
+        block=context.get(name)
+        if isinstance(block,dict):block.update(quality='stale',missing_reason=reason,**dict.fromkeys(fields))
+
+
 def snapshot(root,now):
     data=copy.deepcopy(cached(root))
     for market in data.get('markets',[]):
@@ -13,6 +24,7 @@ def snapshot(root,now):
         try:expected=str(expected_session(code,now))
         except ValueError:
             market.update(quality='pending',missing_reason='交易所新年度日历尚未验证，暂停该市场信号')
+            _invalidate_context(market,market['missing_reason'])
             for row in data.get('signals',[]):
                 if row['market']==code:row.update(state=None,new_event=None,quality='pending',eligible_for_realtime_event=False,missing_reason=market['missing_reason'])
             continue
@@ -21,12 +33,14 @@ def snapshot(root,now):
             if market.get('iv_atm30'):
                 market['iv_atm30'].update(quality='stale',pressure_state=None,missing_reason='对应价格交易日尚未更新至 '+expected)
                 market['current_iv_quality']='stale'
+            _invalidate_context(market,'市场价格交易日已过期')
             for row in data.get('signals',[]):
                 if row['market']==code:row.update(state=None,new_event=None,quality='stale',missing_reason='价格尚未更新至最近完整交易日',eligible_for_realtime_event=False)
     generated=data.get('generated_at')
     if not generated or (now-datetime.fromisoformat(generated)).total_seconds()>7200:
         data['quality']='stale';data['collector_stale']=True
         for market in data.get('markets',[]):
+            _invalidate_context(market,'量化任务已超过两小时未更新')
             if market.get('iv_atm30'):
                 market['iv_atm30'].update(quality='stale',pressure_state=None,missing_reason='量化计算任务超过两小时未更新')
                 market['current_iv_quality']='stale'
@@ -41,7 +55,7 @@ def summary(root,now,days=None,compact=False):
     data=snapshot(root,now);rows=data.get('signals',[])
     result=dict(schema_version='1.0',snapshot_id=data.get('snapshot_id'),generated_at=data.get('generated_at'),
                 quality=data.get('quality','missing'),formula_version=data.get('formula_version'),research_version=data.get('research_version'),
-                markets=[{k:r.get(k) for k in ('market','name','session_date','expected_session_date','bar_end_at','available_at','fetched_at','price','price_source','quality','iv_last_value','iv_last_session','iv_quality','iv_name','iv_atm30','current_iv_quality','legacy_iv_note')} for r in data.get('markets',[])],
+                markets=[{k:r.get(k) for k in ('market','name','session_date','expected_session_date','bar_end_at','available_at','fetched_at','price','price_source','quality','iv_last_value','iv_last_session','iv_quality','iv_name','iv_atm30','current_iv_quality','legacy_iv_note','participation')} for r in data.get('markets',[])],
                 signals=[{k:r.get(k) for k in ('market','signal_id','session_date','state','new_event','quality','episode_duration_bars','event_start_uncertain','eligible_for_realtime_event')} for r in rows],
                 focus_evidence=[{k:r['evidence'].get(k) for k in ('market','signal_id','holding_period','completed_events','wins','confidence_interval','median_return_pct','worst_mae_pct','matched_state_baseline')}
                                 for r in rows if (r['market'],r['signal_id']) in FOCUS and r.get('evidence')],
@@ -62,7 +76,7 @@ def summary(root,now,days=None,compact=False):
         result=dict(schema_version='1.0',representation='reference_summary',snapshot_id=data.get('snapshot_id'),
                     generated_at=data.get('generated_at'),quality=data.get('quality','missing'),formula_version=data.get('formula_version'),
                     research_version=data.get('research_version'),rule_count=len(rows),
-                    market_sessions={m['market']:{k:m.get(k) for k in ('session_date','quality','iv_quality','iv_atm30','current_iv_quality','legacy_iv_note')} for m in data.get('markets',[])},
+                    market_sessions={m['market']:{k:m.get(k) for k in ('session_date','quality','iv_quality','iv_atm30','current_iv_quality','legacy_iv_note','participation')} for m in data.get('markets',[])},
                     focus_signals=[{k:r.get(k) for k in ('market','signal_id','state','new_event','quality')} for r in rows if (r['market'],r['signal_id']) in FOCUS],
                     rule_counts=dict(new=sum(r.get('new_event') is True for r in rows),true=sum(r.get('state') is True for r in rows),unknown=sum(r.get('state') is None for r in rows)),
                     history_path=result['history_path'],evidence_path=result['evidence_path'],window=result.get('window'),

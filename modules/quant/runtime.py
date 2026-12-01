@@ -128,6 +128,9 @@ def run(root=ROOT,force=False,refresh=True,now=None):
                     store.feed('iv_atm30:CYB',dict(store.feed('iv_atm30:CYB'),quality='missing',
                         last_attempt_at=now.isoformat(),last_error=str(exc)[:240]))
                 store.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('cyb_atm30_last_attempt',str(now.timestamp())));store.db.commit()
+            from .participation import collect as collect_participation
+            try:collect_participation(store,now,force=force)
+            except Exception as exc:LOG.warning('participation context collection failed: %s',str(exc)[:180])
         for market in MARKETS:
             for key in ('price:'+market,'iv:'+market):
                 if store.feed(key).get('last_error'):errors.setdefault(key,store.feed(key)['last_error'])
@@ -228,6 +231,8 @@ def run(root=ROOT,force=False,refresh=True,now=None):
                    '美股SPX配VIX、NDX配VXN；SOX只用自身RV；分别独立回测，不借用其他市场胜率',
                    'VXN此次官方CSV起于2009-09-14，不能检验互联网泡沫和2008危机；美股按纽约完整交易日/夏令时/半日市',
                    '原始供应商发布时间未知时 available_at 是首次HTTP观测时间，不是事先可用时间']))
+        from .participation import enrich
+        enrich(store,result,root,completed)
         store.db.execute('INSERT OR REPLACE INTO snapshots VALUES(?,?)',(run_id,json.dumps(result,ensure_ascii=False,allow_nan=False)));store.db.commit()
         atomic(directory/'latest.json',result);store.db.close()
         LOG.info('quant run_id=%s quality_status=%s duration=%.3f event_changes=%s',run_id,result['quality'],result['duration_seconds'],changes)

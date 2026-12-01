@@ -88,6 +88,12 @@ def build(data):
                          state_basis='新ATM隐波高位且20日下跌' if alt_ok and alt.get('pressure_state') is True else f"RSI {f['rsi_14']:.1f}" if state=='下跌超卖' else '详情 →',
                          volatility=dict(source=source,value=vol_value if price_ok else None,percentile=percentile if price_ok else None,state=vol_state if price_ok else '待更新',note=vol_note),
                          active_signals=[s['signal_id'] for s in active],has_new=any(s['new_event'] for s in own)))
+        from .participation import describe
+        context=m.get('participation') or {}
+        relative=context.get('relative_strength') or {}
+        rows[-1]['relative_strength']=(dict(benchmark=relative['benchmark'],value=relative['value'])
+            if price_ok and relative.get('quality')=='ok' else None)
+        rows[-1]['participation']=describe(context) if price_ok else dict(text='价格待更新',detail='暂不解释参与背景',quality='stale')
     briefs=[]
     for group in ('A股','港股','美股','加密'):
         members=[r for r in rows if r['group']==group and r['price_ok']]
