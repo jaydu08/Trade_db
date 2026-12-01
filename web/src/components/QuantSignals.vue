@@ -67,7 +67,7 @@ defineExpose({ checkUpdates })
             <span class="identity"><b>{{ r.name }} <i v-if="r.has_new">新</i></b><span>{{ n(r.price) }} <small>{{ ['BTC', 'ETH'].includes(r.market) ? 'USD' : '' }}</small></span><small>{{ r.session_date?.slice(5) || '待更新' }}{{ ['BTC', 'ETH'].includes(r.market) ? ' UTC日线' : ' 收盘' }}</small></span>
             <span class="return" :class="{ up: r.ret20 > 0, down: r.ret20 < 0 }"><small class="mobile-label">20日</small>{{ pct(r.ret20, true) }}</span>
             <span class="trend"><small class="mobile-label">趋势</small>{{ r.trend }}</span>
-            <span class="volatility"><b>{{ r.volatility.source }} {{ n(r.volatility.value) }}% <em :class="{ elevated: r.volatility.state !== '常态' }">{{ r.volatility.state }}</em></b><small>{{ r.volatility.percentile == null ? '历史覆盖待补' : `自身一年P${n(r.volatility.percentile * 100)}` }}<template v-if="r.volatility.source === 'RV' && r.market !== 'SOX'"> · {{ r.volatility.note }}</template></small></span>
+            <span class="volatility"><b>{{ r.volatility.source }} {{ n(r.volatility.value) }}% <em :class="{ elevated: r.volatility.state !== '常态' }">{{ r.volatility.state }}</em></b><small>{{ r.volatility.percentile == null ? '历史覆盖待补' : `自身一年P${n(r.volatility.percentile * 100)}` }}<template v-if="r.volatility.note"> · {{ r.volatility.note }}</template></small></span>
             <span class="state"><b class="state-chip" :class="r.tone">{{ r.state }}</b><small>{{ r.state_basis || '详情 →' }}</small></span>
           </button>
         </div>

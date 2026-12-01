@@ -120,6 +120,14 @@ def run(root=ROOT,force=False,refresh=True,now=None):
                     key='fng:BTC' if market=='fng' else 'iv:'+market;errors[key]=error
                     store.feed(key,dict(store.feed(key),last_attempt_at=now.isoformat(),last_error=error))
                 store.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('indicators_last_attempt',str(now.timestamp())));store.db.commit()
+            # Separate metric/storage; never substitutes into the frozen QVIX rules.
+            if force or now.timestamp()-float(store.setting('cyb_atm30_last_attempt') or 0)>=3600:
+                from .cyb_iv import Collector
+                try: Collector(store,now).collect()
+                except Exception as exc:
+                    store.feed('iv_atm30:CYB',dict(store.feed('iv_atm30:CYB'),quality='missing',
+                        last_attempt_at=now.isoformat(),last_error=str(exc)[:240]))
+                store.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',('cyb_atm30_last_attempt',str(now.timestamp())));store.db.commit()
         for market in MARKETS:
             for key in ('price:'+market,'iv:'+market):
                 if store.feed(key).get('last_error'):errors.setdefault(key,store.feed(key)['last_error'])
@@ -200,6 +208,12 @@ def run(root=ROOT,force=False,refresh=True,now=None):
                     iv_window_start=str(features.index[max(0,len(features)-year-1)].date()),iv_window_end=str(features.index[-2].date()) if len(features)>1 else None,
                     required_year_bars=year,iv_valid_count=feature['iv_window_count'],iv_coverage=feature['iv_window_count']/year if feature['iv_window_count'] is not None else None,
                     rv_valid_count=feature['rv_window_count'],quantile_excludes_current=True,percentile_tie_policy='prior valid observations <= current / prior valid count')))
+            if market=='CYB':
+                from .cyb_iv import view as cyb_view
+                markets[-1]['iv_atm30']=cyb_view(store,day,price_points)
+                current_iv=markets[-1]['iv_atm30']
+                markets[-1]['current_iv_quality']=current_iv['quality']
+                markets[-1]['legacy_iv_note']='iv/iv_quality与IV90_DOWN保留旧QVIX研究；当前独立隐波请读iv_atm30，不得拼接或复用旧胜率'
         store.db.commit()
         history={market:store.events(market,100000) for market in MARKETS}
         for market,events in history.items():atomic(directory/'events'/f'{market}.json',dict(market=market,events=events))
@@ -209,6 +223,7 @@ def run(root=ROOT,force=False,refresh=True,now=None):
             source_errors=errors,forward=store.forward_summary(),duration_seconds=time.monotonic()-started,event_changes=changes,
             notes=['研究监控，不下单、不自动配仓；半年胜率不是明日或下周上涨概率',
                    'RV为实际波动率，不是隐波/VIX；恒科VHSI为跨指数参考；QVIX为第三方ETF隐波',
+                   '创业板ETF ATM隐波30日为独立收盘推算口径，不拼接QVIX，不复用其历史胜率；原IV规则仍明确标为旧QVIX研究',
                    '历史回补不算上线后前瞻；未到期不计完成胜率；MAE为相对进入价最坏浮亏',
                    '美股SPX配VIX、NDX配VXN；SOX只用自身RV；分别独立回测，不借用其他市场胜率',
                    'VXN此次官方CSV起于2009-09-14，不能检验互联网泡沫和2008危机；美股按纽约完整交易日/夏令时/半日市',

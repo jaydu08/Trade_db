@@ -41,7 +41,9 @@ def build(data):
         code=m['market'];f=m.get('features') or {};price_ok=m.get('quality')=='ok' and not data.get('collector_stale')
         own=[signal_view(s,price_ok) for s in data.get('signals',[]) if s.get('market')==code and s.get('signal_id')];signals.extend(own)
         active=[s for s in own if s['state'] is True]
-        pressure=any(s['family']=='pressure' for s in active)
+        alt=m.get('iv_atm30') or {}
+        alt_ok=code=='CYB' and price_ok and alt.get('quality')=='ok' and alt.get('session_date')==m.get('session_date') and finite(alt.get('value'))
+        pressure=any(s['family']=='pressure' for s in active) or (alt_ok and alt.get('pressure_state') is True)
         repair=any(s['family']=='repair' for s in active)
         breakout=any(s['family']=='breakout' for s in active)
         oversold=finite(f.get('rsi_14')) and f['rsi_14']<30
@@ -66,17 +68,24 @@ def build(data):
         vol_value=f.get('iv') if use_iv else f.get('rv_20')
         vol_state='历史不足' if not finite(percentile) else '极高' if percentile>=.9 else '偏高' if percentile>=.75 else '常态'
         vol_note='仅自身RV' if code=='SOX' else '自身RV；VHSI仅参考' if code=='HSTECH' else '期权源待恢复，使用自身RV' if not use_iv and m.get('iv_quality') not in ('ok','not_applicable') else '当前压力来自自身RV' if rv_pressure and not use_iv else ''
+        if alt_ok and not rv_pressure:
+            source='ATM隐波30日';vol_value=alt['value'];percentile=alt.get('percentile_1y')
+            vol_state='历史不足' if not finite(percentile) else '极高' if percentile>=.9 else '偏高' if percentile>=.75 else '常态'
+            vol_note='ETF期权收盘自算，独立口径'
+        if alt_ok and rv_pressure:vol_note='当前压力来自自身RV；新隐波见详情'
         if not price_ok:
             issues.append(dict(market=code,name=NAMES[code],kind='price',status='价格待更新',asof=m.get('session_date'),reason=m.get('missing_reason') or '计算任务待更新'))
-        if m.get('iv_applicable',True) and m.get('iv_quality') not in ('ok','not_applicable'):
+        if m.get('iv_applicable',True) and m.get('iv_quality') not in ('ok','not_applicable') and not alt_ok:
             pending=m.get('iv_quality')=='pending'
             paused=(m.get('iv_source') or {}).get('last_error',{}).get('error_type')=='SourceNotUpdating'
             issues.append(dict(market=code,name=NAMES[code],kind='iv',status='等待期权日线' if pending else '期权源停更' if paused else '期权源暂不可用',
                                asof=m.get('iv_last_session'),reason='价格与RV继续更新；不使用旧隐波判断当前信号',
                                source_checked_at=(m.get('iv_source') or {}).get('fetched_at') or (m.get('iv_source') or {}).get('last_attempt_at')))
+        if code=='CYB' and not alt_ok and alt:
+            issues.append(dict(market=code,name=NAMES[code],kind='iv_atm30',status='自算隐波待更新',asof=(alt.get('feed') or {}).get('latest_valid_session'),reason='未取得当前完整交易日的有效期权组合，继续使用自身RV'))
         rows.append(dict(market=code,name=NAMES[code],group=GROUPS[code],price=p,ret20=f.get('ret_20'),session_date=m.get('session_date'),
                          price_ok=price_ok,trend=trend,trend_code=trend_code,state=state,tone=tone,pressure=pressure,
-                         state_basis=f"RSI {f['rsi_14']:.1f}" if state=='下跌超卖' else '详情 →',
+                         state_basis='新ATM隐波高位且20日下跌' if alt_ok and alt.get('pressure_state') is True else f"RSI {f['rsi_14']:.1f}" if state=='下跌超卖' else '详情 →',
                          volatility=dict(source=source,value=vol_value if price_ok else None,percentile=percentile if price_ok else None,state=vol_state if price_ok else '待更新',note=vol_note),
                          active_signals=[s['signal_id'] for s in active],has_new=any(s['new_event'] for s in own)))
     briefs=[]

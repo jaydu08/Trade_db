@@ -12,9 +12,9 @@ LOG=logging.getLogger(__name__)
 ADAPTER_VERSION='quant-sources-1.1.0'
 
 
-def response(store,key,url,params=None):
+def response(store,key,url,params=None,headers=None):
     start=time.monotonic()
-    r=requests.get(url,params=params,headers={'User-Agent':'Trade-db-research/1.0','Referer':'https://finance.sina.com.cn'},timeout=15)
+    r=requests.get(url,params=params,headers=headers or {'User-Agent':'Trade-db-research/1.0','Referer':'https://finance.sina.com.cn'},timeout=15)
     r.raise_for_status()
     fetched=datetime.now(timezone.utc).isoformat();digest=hashlib.sha256(r.content).hexdigest()
     directory=store.root/'raw'/key;directory.mkdir(parents=True,exist_ok=True)
