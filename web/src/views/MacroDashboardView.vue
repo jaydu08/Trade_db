@@ -5,6 +5,7 @@ import QuantSignals from '../components/QuantSignals.vue'
 
 const payload = ref<any>({ macro: [], futures: [], movers: [], global_assets: [], commodity_trends: {}, stock_activity: [], crypto_activity: [], errors: {}, notes: [] })
 const loading = ref(false)
+const quantPanel = ref<InstanceType<typeof QuantSignals> | null>(null)
 const error = ref('')
 const category = ref('全部')
 const commodityWindow = ref<'3d' | '7d' | '30d'>('7d')
@@ -42,6 +43,11 @@ async function fetchData() {
 onMounted(() => { fetchData(); timer = setInterval(fetchData, 60000) })
 onUnmounted(() => { serial++; if (timer) clearInterval(timer) })
 
+async function refreshPage() {
+  await fetchData()
+  quantPanel.value?.checkUpdates()
+}
+
 function number(value: any, digits = 2): string {
   const n = Number(value)
   return value == null || !Number.isFinite(n) ? '—' : n.toLocaleString('en-US', { maximumFractionDigits: digits })
@@ -75,11 +81,11 @@ function sentimentName(value: number): string {
 
 <template>
   <section class="macro-page">
-    <div class="heading"><div><h2>宏观与大宗</h2><p>利率 · 美元 · 市场成交活跃度 · 商品异动</p></div><button @click="fetchData" :disabled="loading">{{ loading ? '读取中…' : '刷新页面' }}</button></div>
+    <div class="heading"><div><h2>宏观与大宗</h2><p>利率 · 美元 · 市场成交活跃度 · 商品异动</p></div><button @click="refreshPage" :disabled="loading">{{ loading ? '读取中…' : '刷新页面' }}</button></div>
     <div v-if="error" class="error">{{ error }}</div>
-    <p class="disclaimer">不同数据的交易时间和发布频率不同，请看每张卡片的时间戳。外盘期货为第三方行情快照，可能延迟；日度宏观指标不能当作盘中报价。页面刷新不会强制向上游重复抓取。</p>
+    <p class="disclaimer">日级指标使用各市场最近完整交易日。量化区支持后台检查更新，其余数据按各自发布频率更新；外盘期货快照可能延迟。</p>
 
-    <QuantSignals :payload="payload.quant" />
+    <QuantSignals ref="quantPanel" :payload="payload.quant" @updated="fetchData" />
     <div class="section-head"><h3>利率与美元</h3><span>FRED 日度发布 · 快照 {{ timeText(payload.macro_checked_at) }}</span></div>
     <div class="card-grid">
       <a v-for="r in macroRows" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">

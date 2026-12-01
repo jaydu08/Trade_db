@@ -25,6 +25,8 @@ def snapshot(root,now):
         data['quality']='stale';data['collector_stale']=True
         for row in data.get('signals',[]):row.update(state=None,new_event=None,quality='stale',eligible_for_realtime_event=False,missing_reason='量化计算任务超过两小时未更新')
     if any(m.get('quality')!='ok' for m in data.get('markets',[])):data['quality']='partial'
+    from .presentation import build
+    data['view']=build(data)
     return data
 
 

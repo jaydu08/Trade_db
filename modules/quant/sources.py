@@ -130,22 +130,35 @@ def us_iv(store,market,now):
     return cboe_iv(store,market,now)
 
 
+def qvix(store,now):
+    failures=[]
+    for url in ('https://1.optbbs.com/d/csv/d/k.csv','http://1.optbbs.com/d/csv/d/k.csv'):
+        try:
+            r,meta=response(store,'Optbbs-QVIX',url)
+            break
+        except requests.RequestException as exc:
+            failures.append(type(exc).__name__)
+    else:raise ValueError('QVIX public downloads unavailable: '+','.join(failures))
+    q=pd.read_csv(io.BytesIO(r.content),encoding='gbk')
+    expected=pd.read_csv(store.root/'research_input/raw/qvix.txt',encoding='gbk',nrows=0).columns
+    if len(q.columns)<75 or list(q.columns[:75])!=list(expected[:75]):raise ValueError('QVIX column identity changed')
+    index=pd.to_datetime(q.iloc[:,0],errors='coerce');results={}
+    for market,col in (('CSI300',12),('CYB',74)):
+        lower='2019-12-23' if market=='CSI300' else '2022-09-19'
+        values=pd.to_numeric(q.iloc[:,col],errors='coerce');cutoff=str(expected_session(market,now))
+        rows={str(day.date()):dict(value=float(v)) for day,v in zip(index,values)
+              if pd.notna(day) and lower<=str(day.date())<=cutoff and pd.notna(v) and np.isfinite(v) and v>0}
+        if not rows:raise ValueError('QVIX valid completed values missing')
+        results[market]=(rows,dict(meta,transport='HTTP public download (AKShare documented)' if url.startswith('http:') else 'HTTPS',
+             transport_failures=failures,latest_file_session=str(index.dropna().max().date()),
+             latest_valid_session=max(rows),invalid_rows=int(values.isna().sum())))
+    return results
+
+
 def indicators(store,now):
     results={};errors={}
     try:
-        r,meta=response(store,'Optbbs-QVIX','https://1.optbbs.com/d/csv/d/k.csv')
-        q=pd.read_csv(io.StringIO(r.content.decode('gbk')))
-        if len(q.columns)<75 or str(q.columns[12])!='13' or str(q.columns[74])!='75':
-            # Frozen file header is 2..74 after its leading date field; validate below.
-            expected=pd.read_csv(store.root/'research_input/raw/qvix.txt',encoding='gbk',nrows=0).columns
-            if list(q.columns[:75])!=list(expected[:75]):raise ValueError('QVIX column identity changed')
-        index=pd.to_datetime(q.iloc[:,0],errors='coerce')
-        for market,col in (('CSI300',12),('CYB',74)):
-            lower='2019-12-23' if market=='CSI300' else '2022-09-19'
-            rows={str(day.date()):dict(value=float(v) if pd.notna(v) and float(v)>0 else None)
-                  for day,v in zip(index,pd.to_numeric(q.iloc[:,col],errors='coerce'))
-                  if pd.notna(day) and lower<=str(day.date())<=str(expected_session(market,now))}
-            results[market]=(rows,meta)
+        results.update(qvix(store,now))
     except Exception as exc:
         for market in ('CSI300','CYB'):errors[market]=dict(error_type=type(exc).__name__,reason=str(exc)[:150])
     try:

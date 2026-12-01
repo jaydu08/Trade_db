@@ -105,8 +105,17 @@ def run(root=ROOT,force=False,refresh=True,now=None):
                 for market,(rows,meta) in results.items():
                     target='BTC' if market=='fng' else market;kind='fng' if market=='fng' else 'iv'
                     revisions=store.merge(target,kind,rows,meta)
-                    store.feed(kind+':'+target,dict(meta,quality='ok',latest_valid_session=max(rows) if rows else None,
-                                                  row_count=len(rows),last_success_epoch=now.timestamp(),**revisions))
+                    key=kind+':'+target
+                    feed_quality='ok';latest=max(rows) if rows else None
+                    if kind=='iv' and latest:
+                        lag=sum(d>latest for d in store.series(target,'price') if d<=str(expected_session(target,now)))
+                        feed_quality='ok' if latest==str(expected_session(target,now)) else 'pending' if lag<=1 else 'stale'
+                    payload=dict(meta,quality=feed_quality,latest_valid_session=latest,last_attempt_at=now.isoformat(),
+                                 row_count=len(rows),last_success_epoch=now.timestamp(),**revisions)
+                    if feed_quality=='stale':
+                        error=dict(error_type='SourceNotUpdating',reason=f'上游有效数据停留在{latest}，下载成功不代表数据已更新')
+                        payload['last_error']=error;errors[key]=error
+                    store.feed(key,payload)
                 for market,error in failed.items():
                     key='fng:BTC' if market=='fng' else 'iv:'+market;errors[key]=error
                     store.feed(key,dict(store.feed(key),last_attempt_at=now.isoformat(),last_error=error))

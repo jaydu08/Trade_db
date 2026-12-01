@@ -27,7 +27,7 @@ function handleLogout() {
 </script>
 
 <template>
-  <div class="layout">
+  <div class="layout" :class="{ 'macro-layout': route.path === '/macro' }">
     <aside class="sidebar">
       <div class="sidebar-header">
         <span class="logo">T</span>
@@ -188,5 +188,19 @@ function handleLogout() {
 .content-area {
   padding: 24px 40px;
   flex: 1;
+}
+.macro-layout .main-content,.macro-layout .content-area{min-width:0}
+@media(max-width:650px){
+  .macro-layout{display:block}
+  .macro-layout .sidebar{position:static;width:100%;padding:8px 10px;border-right:0;border-bottom:1px solid var(--border)}
+  .macro-layout .sidebar-header{display:none}
+  .macro-layout .nav-list{flex-direction:row;overflow-x:auto;flex:initial;gap:2px}
+  .macro-layout .nav-item{flex:0 0 auto;font-size:11px;padding:5px 7px;gap:4px}
+  .macro-layout .nav-icon{font-size:12px;width:auto}
+  .macro-layout .sidebar-footer{border:0;margin:4px 0 0;padding:0;justify-content:flex-end;gap:6px}
+  .macro-layout .user-name,.macro-layout .logout-btn{font-size:10px}
+  .macro-layout .main-content{margin-left:0;width:100%}
+  .macro-layout .content-area{padding:16px 10px}
+  .macro-layout .top-bar{display:none}
 }
 </style>

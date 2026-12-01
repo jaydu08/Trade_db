@@ -2893,6 +2893,20 @@ def macro_dashboard(user: UserContext = Depends(get_current_user)):
 
 
 # --------------- Quant research (same existing authentication) ---------------
+@app.post('/api/quant/refresh',status_code=202)
+def quant_refresh(user: UserContext = Depends(get_current_user)):
+    from modules.quant.refresh import request
+    from modules.quant.runtime import ROOT
+    return request(ROOT)
+
+
+@app.get('/api/quant/refresh')
+def quant_refresh_status(user: UserContext = Depends(get_current_user)):
+    from modules.quant.refresh import status
+    from modules.quant.runtime import ROOT
+    return status(ROOT)
+
+
 @app.get('/api/quant/evidence')
 def quant_evidence(market: str = '', user: UserContext = Depends(get_current_user)):
     from modules.quant.runtime import evidence
