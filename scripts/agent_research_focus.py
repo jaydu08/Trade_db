@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 
 RESEARCH_INSTRUCTIONS = [
@@ -20,6 +22,8 @@ RESEARCH_INSTRUCTIONS = [
     '无法读取历史时明确去重范围，不能声称已完成跨日报或TG去重。',
     '简述事实、对公司业务/融资/股本的影响和后续关键日期；未查到重大新信息无需逐股凑数。',
     '公司简介是历史背景，不是近期新闻；清单数据不代表真实持仓或交易建议。',
+    '名单是否可用看export_date和membership_quality；membership_last_changed_at只跟踪成员变化。'
+    'profile_stale/profile_review_due是简介超过180天未复核的提示，不代表名单失效；不得把导出时间当作公司资料更新时间。',
 ]
 
 
@@ -106,14 +110,19 @@ def _profiles(root, identities):
         return profiles
 
 
-def build_focus(root, now):
+def build_focus(root, now, previous=None):
     """No source writes, HTTP, LLM calls, or application imports. Disabled by default."""
+    if now.tzinfo is None:raise ValueError('focus export requires timezone-aware time')
+    now=now.astimezone(ZoneInfo('Asia/Shanghai'))
     config_path = root / 'data/agent_focus_config.json'
     if not config_path.exists():
         return None
     config = _read_json(config_path)
     if not config.get('enabled'):
         return None
+    if previous is None:
+        try:previous=_read_json(root/'data/agent_focus_export_state.json')
+        except (OSError,ValueError):previous={}
     username = str(config.get('username') or '').strip()
     if not username:
         raise ValueError('enabled research focus requires an explicit username')
@@ -155,6 +164,7 @@ def build_focus(root, now):
                 add(dict(row))
     except (OSError, ValueError, sqlite3.Error):
         issues.append('active research source unavailable for selected owner')
+    membership_issues=list(issues)
     try:
         profiles = _profiles(root, set(merged)) if merged else {}
     except (OSError, sqlite3.Error):
@@ -168,14 +178,35 @@ def build_focus(root, now):
             item[field] = profile.get(field)
         asof = item['profile_asof']
         try:
-            stale = (now.date() - datetime.fromisoformat(asof).date()).days > 180 if asof else None
+            age = (now.date() - datetime.fromisoformat(asof).date()).days if asof else None
+            stale = age > 180 if age is not None else None
         except ValueError:
-            stale = None
+            age = stale = None
         item.update(profile_source='Trade_db local company metadata' if profile else None,
                     profile_stale=stale, quality='partial' if profile else 'missing',
+                    profile_age_days=age,profile_review_due=stale,
+                    profile_status='missing' if not item['main_business'] else 'review_due' if stale else 'undated_background' if age is None else 'dated_background',
+                    profile_usage='historical_company_background; age flag is not proof of incorrectness or invalid membership',
                     missing_reason=None if item['main_business'] else 'company business description unavailable')
         items.append(item)
-    return dict(schema_version='1.0', generated_at=now.isoformat(timespec='seconds'),
+    identities=[dict(market=i['market'],symbol=i['symbol']) for i in items]
+    digest=hashlib.sha256(json.dumps(identities,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    previous=previous or {}
+    old_digest=previous.get('membership_hash')
+    if old_digest is None and isinstance(previous.get('items'),list):
+        old_members=sorted({(i.get('market'),i.get('symbol')) for i in previous['items']})
+        old_digest=hashlib.sha256(json.dumps([dict(market=m,symbol=s) for m,s in old_members],sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    stamp=now.isoformat(timespec='seconds')
+    changed=previous.get('membership_last_changed_at')
+    if not membership_issues and old_digest and old_digest!=digest:changed=stamp
+    return dict(schema_version='1.1', generated_at=stamp,exported_at=stamp,export_date=str(now.date()),
+                membership_hash=digest,membership_last_changed_at=changed,
+                membership_tracking_started_at=previous.get('membership_tracking_started_at') or stamp,
+                membership_change_time_basis='first export observing different normalized members; exact UI edit time and legacy change time are unknown',
+                membership_quality='partial' if membership_issues else 'ok',
+                profile_policy=dict(review_after_days=180,age_flag_meaning='background review due, not membership invalidation',
+                                    review_due_count=sum(i['profile_review_due'] is True for i in items),
+                                    missing_count=sum(not i['main_business'] for i in items)),
                 scope='CN/HK/US combined research universe; membership does not identify holdings',
                 count=len(items), items=items, quality='partial' if issues else 'ok',
                 missing_reason='; '.join(issues) if issues else None,
@@ -189,17 +220,19 @@ def build_focus(root, now):
 def write_focus(root, output, now):
     """Stable standalone entry point, including when today's daily archive is already frozen."""
     from generate_agent_snapshot import atomically_write
-    focus = build_focus(root, now)
+    path = output / 'focus.json'
+    old = _read_json(path) if path.exists() else {}
+    focus = build_focus(root, now, previous=old if old.get('membership_quality',old.get('quality')) in (None,'ok') else None)
     if focus is None:
         return None
-    path = output / 'focus.json'
-    if path.exists():
-        old = _read_json(path)
-        if {k: v for k, v in old.items() if k != 'generated_at'} == {
-                k: v for k, v in focus.items() if k != 'generated_at'}:
-            return old
+    if {k:v for k,v in old.items() if k not in ('generated_at','exported_at')} == {
+            k:v for k,v in focus.items() if k not in ('generated_at','exported_at')}:
+        focus=old
     data = (json.dumps(focus, ensure_ascii=False, separators=(',', ':'), allow_nan=False) + '\n').encode()
     if len(data) > 100_000:
         raise ValueError('research focus exceeds 100 KB; refusing silent truncation')
     atomically_write(path, data)
+    if focus['membership_quality']=='ok':
+        state={k:focus[k] for k in ('membership_hash','membership_last_changed_at','membership_tracking_started_at')}
+        atomically_write(root/'data/agent_focus_export_state.json',(json.dumps(state)+'\n').encode())
     return focus

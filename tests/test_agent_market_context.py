@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from modules.ingestion.market_context import breadth_from_rows, full_market_rows, fetch_indices
+from modules.ingestion.market_context import breadth_from_rows, full_market_rows, fetch_indices,qualify_index_record
 from modules.ingestion.tencent_quote import fetch_unadjusted_daily
 
 
@@ -77,6 +77,17 @@ class MarketContextTest(unittest.TestCase):
         self.assertEqual(result['advancing'], 1200)
         self.assertEqual(result['quality'], 'partial')
         self.assertFalse(result['is_all_market_total'])
+
+    def test_legacy_hk_index_cache_is_requalified_without_changing_price(self):
+        old=dict(market='HK',symbol='HSI',source='Tencent index quote',close=22126.36,change_pct=-.92,
+                 volume=16579261.2792,turnover=16579261.279,volume_unit='shares',turnover_currency='HKD',quality='ok',stale=False)
+        row=qualify_index_record(old)
+        self.assertEqual(row['close'],old['close']);self.assertEqual(row['change_pct'],old['change_pct'])
+        self.assertEqual(row['quality'],'ok');self.assertFalse(row['stale'])
+        for field in ['volume','turnover','volume_unit','turnover_currency']:self.assertIsNone(row[field])
+        self.assertEqual(row['provider_raw_metrics']['field_37'],old['turnover'])
+        self.assertEqual(qualify_index_record(row),row)
+        self.assertIsNotNone(old['turnover'])
 
     def test_local_close_refresh_is_not_suppressed_by_six_hour_ttl(self):
         from modules.monitor.macro_dashboard import global_post_close_due

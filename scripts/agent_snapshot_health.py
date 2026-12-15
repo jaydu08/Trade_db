@@ -79,18 +79,24 @@ def audit(snapshot, output, now):
                 and row.get('change_pct') is not None):
             problems.append(f"macro {row.get('id')} ineligible observation exposes daily change")
     stale_macro = [row['id'] for row in snapshot.get('overview', {}).get('macro', []) if row.get('stale')]
-    quality = 'error' if problems else 'partial' if stale_macro or any(v['significant_drop'] for v in comparisons.values()) else 'ok'
+    unverified_metrics=[dict(market=m.get('market'),symbol=r.get('symbol'),field=field,
+                             reason=r.get(field+'_missing_reason'))
+                        for m in snapshot.get('overview',{}).get('markets',[]) for r in m.get('major_indices') or []
+                        for field in ('volume','turnover') if r.get(field+'_quality')=='unverified']
+    quality = 'error' if problems else 'partial' if stale_macro or unverified_metrics or any(v['significant_drop'] for v in comparisons.values()) else 'ok'
     result = dict(schema_version='1.0', snapshot_id=snapshot.get('snapshot_id'),
                   snapshot_generated_at=snapshot.get('generated_at'),
                   audited_at=now.isoformat(timespec='seconds'), quality=quality,
                   suitable_for_automated_research=not problems,
-                  use_caveat='Exclude stale macro indicators; coverage is a candidate pool, not full market' if stale_macro else None,
+                  use_caveat='; '.join((['Exclude stale macro indicators; coverage is a candidate pool, not full market'] if stale_macro else [])+
+                                      (['Exclude unverified index trading metrics; index prices remain independently qualified'] if unverified_metrics else [])) or None,
                   failures=problems, coverage_change=comparisons,
                   negative_coverage={r['market']: r.get('negative_coverage_status') for r in coverage},
                   source_health=snapshot.get('source_health', []),
                   stale_macro_indicators=stale_macro,
                   stale_indicator_count=len(stale_macro),
-                  missing_fields=['verified_stock_adjustment'] + [
+                  unverified_index_metrics=unverified_metrics,
+                  missing_fields=['verified_stock_adjustment'] + [f"index_metric:{r['market']}:{r['symbol']}:{r['field']}" for r in unverified_metrics]+[
                       f"market_index_breadth:{row['market']}" for row in snapshot.get('overview', {}).get('markets', [])
                       if not row.get('major_index') or not row.get('breadth') or row.get('breadth', {}).get('advancing') is None])
     return result

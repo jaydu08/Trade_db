@@ -59,6 +59,13 @@ class TencentQuoteTests(unittest.TestCase):
         self.assertEqual(q['timestamp'], '2026-11-05 16:08:22')
         self.assertEqual(q['currency'], 'HKD')
 
+    def test_hk_index_fields_are_raw_only_even_when_numbers_differ(self):
+        for code in ['HSI','HSCEI','HSTECH']:
+            q=parse_quotes(sample('hk'+code,volume='16579261.2792',amount='16579261.279'),{'hk'+code:code},'HK')[code]
+            self.assertEqual(q['price'],10);self.assertIsNone(q['volume']);self.assertIsNone(q['amount'])
+            self.assertEqual(q['provider_raw_metrics']['field_6'],16579261.2792)
+            self.assertEqual(q['amount_quality'],'unverified');self.assertIsNone(q['volume_unit'])
+
     def test_us_units_and_completed_session_timestamp(self):
         q = parse_quotes(sample('usAAPL', '2026-11-04 16:00:01'), {'usAAPL': 'AAPL'}, 'US')['AAPL']
         self.assertEqual(q['volume'], 100)

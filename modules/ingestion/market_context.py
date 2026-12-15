@@ -122,6 +122,14 @@ def qualify_breadth(market, record):
 
 def qualify_index_record(record):
     record = dict(record)
+    if record.get('market')=='HK' and record.get('source')=='Tencent index quote':
+        raw=record.get('provider_raw_metrics')
+        if not raw:raw=dict(field_6=record.get('volume'),field_37=record.get('turnover'),basis='legacy Tencent fields before unit qualification')
+        reason='Tencent HK index volume/turnover units and constituent aggregation are unverified; duplicate-looking vendor fields are not confirmed shares/HKD'
+        record.update(provider_raw_metrics=raw,volume=None,volume_unit=None,volume_quality='unverified',
+                      turnover=None,turnover_currency=None,turnover_quality='unverified',
+                      volume_missing_reason=reason,turnover_missing_reason=reason,
+                      coverage_scope='named index price; vendor trading metrics retained raw only, not verified constituent or market totals')
     if record.get('market') == 'US':
         # Index points * vendor volume is not traded USD. This field has no
         # verified cash-notional definition for Tencent US index symbols.
@@ -159,6 +167,7 @@ def fetch_indices(market, expected, now):
                            timestamp_timezone=quote.get('timestamp_timezone'), collected_at=now.isoformat(),
                            coverage_scope='named index and provider-reported trading aggregate, not all-market turnover',
                            price_adjustment='index-provider published level; not a stock adjusted price',
+                           **({'provider_raw_metrics':quote['provider_raw_metrics']} if quote.get('provider_raw_metrics') else {}),
                            quality='ok' if valid else 'missing', stale=not valid,
                            missing_reason=None if valid else 'index quote absent or does not match expected completed session'))
     return [qualify_index_record(row) for row in result]

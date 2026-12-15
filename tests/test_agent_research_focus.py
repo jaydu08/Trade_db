@@ -112,6 +112,53 @@ class FocusTest(unittest.TestCase):
         daily.assert_not_called()
         period.assert_not_called()
 
+    def test_daily_export_advances_without_claiming_membership_change_or_profile_refresh(self):
+        output=self.root/'public/agent/v1'
+        old=write_focus(self.root,output,self.now)
+        fresh=write_focus(self.root,output,self.now+timedelta(days=1))
+        self.assertNotEqual(old['generated_at'],fresh['generated_at'])
+        self.assertEqual(fresh['exported_at'],fresh['generated_at'])
+        self.assertEqual(fresh['membership_hash'],old['membership_hash'])
+        self.assertEqual(fresh['membership_tracking_started_at'],old['membership_tracking_started_at'])
+        self.assertIsNone(fresh['membership_last_changed_at'])
+        self.assertEqual(next(x for x in fresh['items'] if x['symbol']=='BNC')['profile_asof'],'2026-10-20 12:00:00')
+        self.assertEqual(build_focus(self.root,self.now+timedelta(days=1))['membership_hash'],fresh['membership_hash'])
+
+    def test_export_day_is_beijing_day_even_when_caller_uses_utc(self):
+        focus=build_focus(self.root,datetime(2026,10,21,17,tzinfo=timezone.utc))
+        self.assertEqual(focus['export_date'],'2026-10-22')
+        self.assertTrue(focus['generated_at'].endswith('+08:00'))
+
+    def test_legacy_export_migration_does_not_invent_historical_change_time(self):
+        output=self.root/'public/agent/v1';output.mkdir(parents=True)
+        legacy=build_focus(self.root,self.now)
+        for key in list(legacy):
+            if key.startswith('membership_') or key in ['export_date','exported_at']:legacy.pop(key)
+        legacy['generated_at']='2026-09-01T00:00:00+08:00'
+        (output/'focus.json').write_text(json.dumps(legacy))
+        fresh=write_focus(self.root,output,self.now)
+        self.assertEqual(fresh['generated_at'],self.now.isoformat(timespec='seconds'))
+        self.assertIsNone(fresh['membership_last_changed_at'])
+
+    def test_profile_age_is_separate_review_flag_not_membership_failure(self):
+        future=self.now+timedelta(days=200)
+        focus=build_focus(self.root,future)
+        item=next(x for x in focus['items'] if x['symbol']=='BNC')
+        self.assertTrue(item['profile_stale']);self.assertTrue(item['profile_review_due'])
+        self.assertEqual(item['profile_status'],'review_due')
+        self.assertEqual(focus['membership_quality'],'ok')
+        self.assertEqual(item['profile_asof'],'2026-10-20 12:00:00')
+
+    def test_member_change_updates_observed_time_but_profile_edit_does_not(self):
+        output=self.root/'public/agent/v1';one=write_focus(self.root,output,self.now)
+        with sqlite3.connect(self.data/'meta.db') as db:db.execute("UPDATE asset_profile SET main_business='新业务'")
+        two=write_focus(self.root,output,self.now+timedelta(hours=1))
+        self.assertEqual(one['membership_hash'],two['membership_hash']);self.assertIsNone(two['membership_last_changed_at'])
+        (self.data/'watchlist.json').write_text('{}')
+        three=write_focus(self.root,output,self.now+timedelta(hours=2))
+        self.assertNotEqual(two['membership_hash'],three['membership_hash'])
+        self.assertEqual(three['membership_last_changed_at'],(self.now+timedelta(hours=2)).isoformat(timespec='seconds'))
+
     def test_owner_mapping_matches_primary_and_explicit_ui_override(self):
         with patch.dict(os.environ, {'WEB_USERNAME': 'game2du', 'ALLOWED_USER_IDS': '77,88',
                                      'WEB_USERS_JSON': '{"game2du":{"chat_id":99},"other":{}}'}):

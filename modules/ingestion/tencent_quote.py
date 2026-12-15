@@ -101,6 +101,11 @@ def parse_quotes(text: str, code_to_symbol: dict[str, str], market: str) -> dict
             'amount_basis': 'provider_reported',
             'market_cap': cap * 100000000 if cap and cap > 0 else None,
         }
+        if market=='HK' and (code in {'hkHSI','hkHSCEI','hkHSTECH'} or (len(fields)>61 and fields[61]=='ZS')):
+            result[symbol].update(volume=None,amount=None,amount_basis='unverified_HK_index_fields',
+                volume_unit=None,amount_unit=None,volume_quality='unverified',amount_quality='unverified',
+                provider_raw_metrics={f'field_{i}':_number(fields[i]) for i in (6,36,37)},
+                metrics_missing_reason='Tencent HK index field units/scope are undocumented; field 6 and field 37 may duplicate; not accepted as shares/HKD')
     return result
 
 
