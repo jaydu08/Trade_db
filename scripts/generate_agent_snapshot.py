@@ -24,6 +24,7 @@ from modules.market_sessions import us_last_completed
 from agent_research_focus import build_focus
 from agent_market_extensions import build_extensions
 from agent_security_identity import canonical_symbol, deduplicate, catalog_type
+from agent_quote_metrics import matched_amount
 
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -526,6 +527,12 @@ def stock_anomaly_snapshot(root, now):
                             ranking_method='observed_1d_return_not_zscore',
                             quality='partial', stale=False,
                             missing_reason='price adjustment or exact exchange not confirmed')
+                if market in ('CN','HK'):
+                    item.update(matched_amount(market,session,row,bar,str(archive) if archive else None))
+                    if bar and str(item.get('amount_source') or '').startswith('TrendDailyBar:'):
+                        item['amount_source_checked_at']=utc_naive_iso(bar['updated_at'])
+                    item['volume']=number(row.get('volume')) if (number(row.get('volume')) or 0)>0 else None
+                    if (number(row.get('turnover_rate')) or 0)>0:item['turnover_rate']=number(row['turnover_rate'])
                 items.append(item)
             raw_eligible_count = len(items)
             items = deduplicate(items)
@@ -708,6 +715,8 @@ def macro_snapshot(root, now):
                                      source_checked_at=epoch_iso(checked),
                                      expected_observation_date=expected_day,
                                      freshness_status=status, source=item.get("source"), quality=quality,
+                                     source_url=item.get('url'),official_series=item.get('official_series'),
+                                     raw_sha256=item.get('raw_sha256'),publisher_prepared_raw=item.get('publisher_prepared_raw'),
                                      stale=stale, stale_reason=reason if stale else None,
                                      missing_reason=reason if status in ('missing', 'unknown') else None))
     activity = payload.get("crypto_activity") or {}

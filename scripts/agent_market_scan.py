@@ -12,6 +12,7 @@ from pathlib import Path
 
 from generate_agent_snapshot import SHANGHAI, atomically_write, number, readonly_db
 from agent_market_calendar import SOURCES, closed_reason, last_session
+from agent_quote_metrics import quote_metrics
 
 
 def parse_observed_at(value):
@@ -104,7 +105,8 @@ def scan(root, output, now=None, quote_getter=None):
                              'observed_at': observed.isoformat(timespec='seconds'),
                              'source_checked_at': checked.isoformat(timespec='seconds'),
                              'provider': str(quote.get('provider') or 'unknown'),
-                             'price_type': 'eod_vendor_close'})
+                             'price_type': 'eod_vendor_close',
+                             **quote_metrics(market,quote,observed.isoformat(timespec='seconds'),checked.isoformat(timespec='seconds'))})
         results[market] = {'session_date': now.date().isoformat(),
                            'market_status': 'open',
                            'source_universe_count': len(candidates),

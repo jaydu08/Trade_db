@@ -69,6 +69,17 @@ class AgentDataQualityTest(unittest.TestCase):
         self.assertEqual(macro_freshness('DFEDTARU', '2026-10-09',
                          self.now.timestamp(), self.now)[0], 'unknown')
 
+    def test_down_candidate_amount_is_preserved_without_any_trend_bar(self):
+        def quotes(symbol,market):
+            return dict(price=90,pct_chg=-10,amount=123456,volume=1000,turnover_rate=1,
+                        timestamp='2026-10-14 16:03:00',provider='Tencent')
+        scan(self.root,self.root/'data/agent_market_scan',self.now,quotes)
+        _,down,*_=stock_anomaly_snapshot(self.root,self.now)
+        candidates=[r for r in down if int(r['symbol'][2:])>=3]
+        self.assertTrue(candidates)
+        self.assertTrue(all(r['amount']==123456 and r['amount_quality']=='observed' for r in candidates))
+        self.assertTrue(all(r['amount_observed_at'].startswith('2026-10-14') for r in candidates))
+
     def test_coverage_change_requires_comparable_version(self):
         output = self.root / 'public/agent/v1'
         (output / 'history').mkdir(parents=True)

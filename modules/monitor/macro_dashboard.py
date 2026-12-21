@@ -230,6 +230,25 @@ def parse_fred_csv(raw):
 
 
 def fetch_fred():
+    """Keep FRED as the general feed; recover Treasury rates from the original publisher."""
+    from modules.ingestion.official_rates import fetch_official_rates,merge_rates,expected_observation
+    rows=[];failure=None
+    try:rows=_fetch_fred_only()
+    except Exception as exc:failure=exc
+    required={'DGS2','DGS10','DFII10'};expected=str(expected_observation(datetime.now(ZoneInfo('Asia/Shanghai'))))
+    latest={r['id']:r.get('asof','') for r in rows}
+    if failure or any(latest.get(key,'')<expected for key in required):
+        try:
+            official=fetch_official_rates(ROOT)
+            for row in official:row['fallback_reason']=str(failure)[:160] if failure else 'FRED daily yields absent or lag expected release'
+            rows=merge_rates(rows,official)
+        except Exception:
+            if not rows:raise
+    if not rows:raise ValueError('FRED and official daily-rate source unavailable')
+    return rows
+
+
+def _fetch_fred_only():
     query = urlencode({'id': ','.join(FRED_SERIES)})
     with urlopen('https://fred.stlouisfed.org/graph/fredgraph.csv?' + query, timeout=20) as response:
         raw = response.read(4_000_001)
@@ -238,6 +257,8 @@ def fetch_fred():
     result = parse_fred_response(raw)
     if len(result) < 4:
         raise ValueError('too few FRED series')
+    checked=datetime.now(ZoneInfo('UTC')).isoformat()
+    for row in result:row['source_checked_at']=checked
     return result
 
 
@@ -295,7 +316,11 @@ def refresh_snapshot(force=False, now=None):
         if not force and not post_close_due and snapshot.get(key) and now - snapshot.get(key + '_checked_at', 0) < ttl:
             continue
         try:
-            snapshot[key] = fetcher()
+            fresh=fetcher()
+            if key=='macro':
+                from modules.ingestion.official_rates import merge_rates
+                fresh=merge_rates(snapshot.get('macro',[]),fresh,snapshot.get('macro_checked_at'))
+            snapshot[key] = fresh
             snapshot[key + '_checked_at'] = now
         except Exception as exc:
             errors[key] = str(exc)[:180]
