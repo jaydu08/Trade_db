@@ -122,7 +122,7 @@ def qualify_breadth(market, record):
 
 def qualify_index_record(record):
     record = dict(record)
-    if record.get('market')=='HK' and record.get('source')=='Tencent index quote':
+    if record.get('market')=='HK' and str(record.get('source')).startswith('Tencent index quote'):
         raw=record.get('provider_raw_metrics')
         if not raw:raw=dict(field_6=record.get('volume'),field_37=record.get('turnover'),basis='legacy Tencent fields before unit qualification')
         reason='Tencent HK index volume/turnover units and constituent aggregation are unverified; duplicate-looking vendor fields are not confirmed shares/HKD'
@@ -145,6 +145,7 @@ def fetch_indices(market, expected, now):
     for code, name, exchange in INDEXES[market]:
         quote = quotes.get(code) or {}
         stamp = str(quote.get('timestamp') or '')
+        source = 'Tencent index quote'
         valid = stamp[:10] == expected and bool(quote.get('price'))
         try:
             observed = dt.datetime.fromisoformat(stamp).replace(tzinfo=ZoneInfo(quote.get('timestamp_timezone') or 'Asia/Shanghai'))
@@ -152,7 +153,13 @@ def fetch_indices(market, expected, now):
                 from modules.market_sessions import us_close_at
                 closed = observed >= us_close_at(dt.date.fromisoformat(expected))
             else:
-                closed = observed.hour >= (15 if market == 'CN' else 16)
+                from modules.market_sessions import HK_HALF_DAYS, hk_half_day_confirmed
+                day = dt.date.fromisoformat(expected)
+                if market == 'HK' and day in HK_HALF_DAYS and observed.hour < 16:
+                    closed = valid and hk_half_day_confirmed(code, day, observed, now, quote['price'])
+                    source += ' + Tencent unadjusted daily close' if closed else ''
+                else:
+                    closed = observed.hour >= (15 if market == 'CN' else 16)
             valid = valid and closed and observed <= now.astimezone(observed.tzinfo)
         except ValueError:
             valid = False
@@ -163,7 +170,7 @@ def fetch_indices(market, expected, now):
                            volume=quote.get('volume') if valid and (quote.get('volume') or 0) > 0 else None, volume_unit='shares in provider index scope',
                            turnover=quote.get('amount') if valid and (quote.get('amount') or 0) > 0 else None,
                            turnover_currency={'CN': 'CNY', 'HK': 'HKD', 'US': 'USD'}[market],
-                           source='Tencent index quote', data_asof=stamp or None,
+                           source=source, data_asof=stamp or None,
                            timestamp_timezone=quote.get('timestamp_timezone'), collected_at=now.isoformat(),
                            coverage_scope='named index and provider-reported trading aggregate, not all-market turnover',
                            price_adjustment='index-provider published level; not a stock adjusted price',

@@ -63,3 +63,23 @@ def verified_us_quote(quote, now, expected=None):
     except (KeyError, ValueError, TypeError):
         return None
     return dict(quote, session_date=expected.isoformat(), observed_at=stamp.isoformat())
+
+
+# SEHK CT/075/25. Do not project exceptions onto unverified future dates.
+HK_HALF_DAYS = frozenset({date(2026, 2, 16), date(2026, 12, 24), date(2026, 12, 31)})
+
+
+def hk_half_day_confirmed(symbol, day, observed, checked, price):
+    """Require a matching unadjusted daily close for boundary/auction ticks."""
+    hk = ZoneInfo('Asia/Hong_Kong')
+    stamp, check = observed.astimezone(hk), checked.astimezone(hk)
+    if (day not in HK_HALF_DAYS or stamp.date() != day or check.date() != day
+            or (check.hour, check.minute) < (12, 10)
+            or stamp > check or (stamp.hour, stamp.minute, stamp.second) < (11, 59, 59)):
+        return False
+    try:
+        from modules.ingestion.tencent_quote import fetch_unadjusted_daily
+        close = dict(fetch_unadjusted_daily(symbol, 'HK', 5)).get(day)
+        return close is not None and close > 0 and math.isclose(float(price), close, rel_tol=1e-9)
+    except Exception:
+        return False

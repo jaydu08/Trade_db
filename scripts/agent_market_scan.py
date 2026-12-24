@@ -13,6 +13,7 @@ from pathlib import Path
 from generate_agent_snapshot import SHANGHAI, atomically_write, number, readonly_db
 from agent_market_calendar import SOURCES, closed_reason, last_session
 from agent_quote_metrics import quote_metrics
+from modules.market_sessions import HK_HALF_DAYS, hk_half_day_confirmed
 
 
 def parse_observed_at(value):
@@ -37,7 +38,7 @@ def candidate_symbols(root, market, day):
     return result
 
 
-def validate_quote(market, day, quote, checked_at):
+def validate_quote(market, day, quote, checked_at, symbol=None):
     if not quote:
         return None, 'no_quote'
     price, change = number(quote.get('price')), number(quote.get('pct_chg'))
@@ -50,6 +51,10 @@ def validate_quote(market, day, quote, checked_at):
         return None, 'missing_observation_time'
     if observed.date() != day or observed > checked_at + timedelta(minutes=5):
         return None, 'wrong_session_date'
+    if market == 'HK' and day in HK_HALF_DAYS:
+        if not symbol or not hk_half_day_confirmed(symbol, day, observed, checked_at, price):
+            return None, 'half_day_close_unconfirmed'
+        return (price, change, observed), None
     close_hour = 15 if market == 'CN' else 16
     if observed.hour < close_hour:
         return None, 'pre_close_quote'
@@ -88,15 +93,19 @@ def scan(root, output, now=None, quote_getter=None):
         def fetch(pair):
             symbol, name = pair
             try:
-                return symbol, name, quote_getter(symbol, market), None
-            except Exception as exc:
-                return symbol, name, None, type(exc).__name__
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            for symbol, name, quote, error in pool.map(fetch, candidates.items()):
+                quote = quote_getter(symbol, market)
                 checked = datetime.now(SHANGHAI) if live_getter else now
-                parsed, reason = validate_quote(market, now.date(), quote, checked)
-                if error or reason:
-                    excluded['provider_error' if error else reason] += 1
+                parsed, reason = validate_quote(market, now.date(), quote, checked, symbol)
+                if parsed and market == 'HK' and now.date() in HK_HALF_DAYS:
+                    quote = dict(quote, provider=(quote.get('provider') or 'unknown') + ' + Tencent unadjusted daily close')
+                return symbol, name, quote, parsed, reason
+            except Exception as exc:
+                return symbol, name, None, None, "provider_error"
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            for symbol, name, quote, parsed, reason in pool.map(fetch, candidates.items()):
+                checked = datetime.now(SHANGHAI) if live_getter else now
+                if reason:
+                    excluded[reason] += 1
                     continue
                 price, change, observed = parsed
                 rows.append({'market': market, 'symbol': symbol,

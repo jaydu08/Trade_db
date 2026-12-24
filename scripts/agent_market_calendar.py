@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from modules.market_sessions import us_archive_session, us_last_completed, us_is_session
+from modules.market_sessions import HK_HALF_DAYS, us_archive_session, us_last_completed, us_is_session
 
 SOURCES = {
     'CN': 'https://www.sse.com.cn/disclosure/dealinstruc/closed/',
@@ -98,7 +98,7 @@ def market_phase(market, now):
             return 'open'
         return 'closing_auction' if minute < 900 else 'post_close'
     # Exchange-announced 2026 half sessions; no inferred future-year holidays.
-    half_day = local.date() in {date(2026, 2, 16), date(2026, 12, 24), date(2026, 12, 31)}
+    half_day = local.date() in HK_HALF_DAYS
     close = 720 if half_day else 960
     if minute < 540:
         return 'pre_open'
