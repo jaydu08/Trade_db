@@ -7,6 +7,9 @@ import re
 import sqlite3
 import time
 import threading
+import logging
+from pathlib import Path
+import tempfile
 from collections import Counter
 from datetime import datetime
 
@@ -27,6 +30,33 @@ _PLATFORMS = {'ethereum': 'ethereum', 'bsc': 'binance-smart-chain',
               'base': 'base', 'solana': 'solana'}
 
 
+_DIRECTORY = Path(__file__).resolve().parents[2] / 'data/market_evidence/coingecko-platforms.json'
+_LOG = logging.getLogger(__name__)
+
+
+def _restore_directory(path, now):
+    try:
+        doc = json.loads(path.read_bytes())
+        ts, rows = doc['checked'], doc['addresses']
+        if (not 0 <= now - ts < 86400 or not isinstance(rows, dict) or not rows
+                or not all(isinstance(k, str) and k.partition(':')[0] in _PLATFORMS
+                           and isinstance(v, str) for k, v in rows.items())):
+            return {}
+        return dict(until=ts+43200, valid_to=ts+86400, addresses=rows)
+    except (OSError, TypeError, ValueError, KeyError):
+        return {}
+
+
+def _save_directory(path, now, rows):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(json.dumps(dict(checked=now, addresses=rows)).encode())
+    os.replace(out.name, path)
+
+
+_identity_cache.update(_restore_directory(_DIRECTORY, time.time()))
+
+
 def _refresh_identities():
     try:
         response = requests.get('https://api.coingecko.com/api/v3/coins/list',
@@ -45,7 +75,12 @@ def _refresh_identities():
             raise ValueError('Empty project directory')
         now = time.time()
         _identity_cache.update(until=now + 12 * 3600, valid_to=now + 86400, addresses=mapping)
-    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        try:
+            _save_directory(_DIRECTORY, now, mapping)
+        except OSError:
+            _LOG.warning('CoinGecko directory could not be persisted')
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+        _LOG.warning('CoinGecko directory refresh failed: %s', type(exc).__name__)
         _identity_cache['until'] = time.time() + 900
     finally:
         _identity_lock.release()

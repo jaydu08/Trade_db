@@ -73,6 +73,19 @@ class MarketQualityTests(unittest.TestCase):
         sec=trend.effective_security(dict(status='pass',pair='p',expires_at=120), 'p',120)
         self.assertEqual(sec['status'],'unknown')
 
+    def test_identity_restart_and_expiry(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'ids.json'
+            rows = {'solana:AbC': 'project', 'base:0xa': ''}
+            trend._save_directory(path, 100, rows)
+            self.assertEqual(trend._restore_directory(path, 101)['addresses'], rows)
+            self.assertFalse(trend._restore_directory(path, 99))
+            self.assertFalse(trend._restore_directory(path, 86500))
+            path.write_text('{')
+            self.assertFalse(trend._restore_directory(path, 101))
+
     def test_identity_cold_read_is_nonblocking_and_does_not_merge_conflicts(self):
         cache={'addresses':{},'until':0}
         with patch.object(trend,'_identity_cache',cache), patch.object(trend,'_identity_lock',threading.Lock()), \
@@ -84,7 +97,8 @@ class MarketQualityTests(unittest.TestCase):
             get.return_value.json.return_value=[
                 {'id':'a','platforms':{'base':'0xA'}}, {'id':'b','platforms':{'base':'0xa'}},
                 {'id':'c','platforms':{'solana':'AbC'}}]
-            trend._refresh_identities()
+            with patch.object(trend, '_save_directory'):
+                trend._refresh_identities()
             self.assertFalse(cache['addresses']['base:0xa'])
             self.assertEqual(cache['addresses']['solana:AbC'], 'c')
 
