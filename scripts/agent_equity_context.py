@@ -1,0 +1,376 @@
+"""Public point-in-time equity context. Reads only dated market data, no network."""
+from collections import defaultdict
+from datetime import date, datetime
+import gzip
+import hashlib
+import json
+import logging
+import math
+from statistics import median
+
+from modules.monitor.market_board import VENUES, close_board, load_panel, pct, period_base
+from modules.monitor.slow_trend import BJT, VERSION, canonical, endpoint, equity, shortlist
+
+ROOT_PATH = 'agent/v1/equity_context'
+FOLDERS = {1:'history', 7:'weekly', 30:'monthly'}
+PERIODS = {1:'daily', 7:'weekly', 30:'monthly'}
+MAX_DETAIL = 600_000
+LOG = logging.getLogger(__name__)
+GUIDE = ('按市场和证券代码读取 by_symbol。先看行业共振及上涨家数，再比较个股相对同行的超额百分点和慢趋势分组。'
+         '同行超额只是相对表现，不能单独归因为公司事件。行业、样本或起止日不齐时不要推断。')
+
+
+def encode(obj):
+    return (json.dumps(obj,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+
+
+def relative_path(days, day):
+    return f'{ROOT_PATH}/{FOLDERS[days]}/{date.fromisoformat(day)}.json'
+
+
+def frozen(root, m, end, cutoff):
+    path=root/'data/slow_trend/research'/m/f'{end}.{VERSION}.json.gz'
+    if not path.exists():
+        return None,'no_frozen_board_for_session'
+    with gzip.open(path,'rt',encoding='utf8') as stream:
+        book=json.load(stream)
+    data=book['data']
+    stamp=datetime.fromisoformat(book['generated_at'])
+    if (book['version']!=VERSION or data['market']!=m or data['session_date']!=str(end)
+            or stamp.tzinfo is None or stamp>cutoff or endpoint(m,stamp)!=end):
+        return None,'signal_version_session_or_cutoff_mismatch'
+    for row in data['rows']:
+        if not row.get('sector'):
+            continue
+        if m=='CN':
+            if row.get('sector_source')!='本地行业映射':
+                return None,'unverified_sector_source'
+        else:
+            sources=('iShares ITOT',) if m=='US' else ('iShares EWH','iShares IEMG','iShares MCHI')
+            if (row.get('sector_source') not in sources or
+                    not 0<=(end-date.fromisoformat(row['sector_asof'])).days<=10):
+                return None,'sector_classification_out_of_window'
+    return book,None
+
+
+def public_slow(book):
+    # Reconstruct explanatory fields from the exact frozen inputs. Never enrich again.
+    rows={r['symbol']:r for r in shortlist(book['data'])}
+    groups={'steady':[], 'swing':[]}
+    seen=set()
+    totals=dict.fromkeys(groups,0)
+    for item in book['candidates']:
+        symbol,group=item['symbol'],item['profile']
+        if group not in groups or symbol in seen or symbol not in rows:
+            raise ValueError('unmatched frozen candidate')
+        seen.add(symbol)
+        r=rows[symbol]
+        totals[group]+=1
+        if totals[group]>10:
+            continue
+        proof=item.get('institution_evidence')
+        flags=[x for x in item['flags'] if x in ('深回撤','高波动','集中急涨')]
+        groups[group].append(dict(
+            rank=totals[group],symbol=symbol,name=r['name'][:64],sector=r.get('sector'),
+            trend_score=item['trend_score'],overall_rank=item['score_rank'],risk_flags=flags,
+            return_20d_pct=round(r['return_20d'],2),return_60d_pct=round(r['return_60d'],2),
+            baseline_dates=r['baseline_dates'],market_percentile=r['market_percentile'],
+            industry_percentile=r.get('industry_percentile'),peer_count=r['peer_count'],
+            liquidity_percentile=r['liquidity_percentile'],above_ma20_sessions=r['above_days'],
+            max_drawdown_40_sessions_pct=round(100*r['drawdown'],2),
+            institution_scored=bool(proof),
+            institution_asof=str(date.fromisoformat(proof['asof'])) if proof else None))
+    return dict(version=VERSION,session_date=book['data']['session_date'],
+                generated_at=book['generated_at'],eligible=totals,**groups)
+
+
+def targets(snapshot,m,end,base,days):
+    if days==1:
+        rows=list(snapshot.get('trend_selected') or [])
+        scan=snapshot.get('market_anomalies') or snapshot.get('anomalies') or {}
+        for key in ('stocks_up','stocks_down','relative_strong','relative_weak'):
+            rows.extend(scan.get(key) or [])
+    else:
+        rows=(snapshot.get('markets') or {}).get('equities_and_commodities') or []
+    result=defaultdict(list)
+    for r in rows:
+        if r.get('market')!=m or not r.get('symbol'):
+            continue
+        if r.get('asset_type') in ('LEVERAGED_ETF','ETF','INVERSE_ETF','FUND','INDEX'):
+            continue
+        s=canonical(str(r['symbol']),m)
+        if not equity(s,r.get('name') or '',m):
+            continue
+        reason=None
+        if r.get('stale') or r.get('alias_conflict') or r.get('is_latest_eligible') is False:
+            reason='ineligible_report_row'
+        elif r.get('session_date')!=str(end):
+            reason='different_session'
+        elif days!=1 and (r.get('actual_baseline_date') or r.get('baseline_date'))!=str(base):
+            reason='different_baseline'
+        result[s].append((reason,r.get('change_pct' if days==1 else 'return_pct'),r.get('price')))
+    return result
+
+
+def report_link(matches,row):
+    if not matches:
+        return None
+    for reason,change,price in matches:
+        if reason:
+            return reason
+        if price is not None and not math.isclose(float(price),row['price'],rel_tol=.001):
+            return 'different_close'
+        if change is None or not math.isclose(float(change),row['return_pct'],abs_tol=.05):
+            return 'different_or_missing_return'
+    return 'aligned'
+
+
+def describe(rows, groups, waves, m, snapshot, end, base, days, slow, displayed):
+    market_median=median(x['return_pct'] for x in rows)
+    labels={k:sorted(v) for k,v in groups.items()}
+    sectors={}
+    active={g['name'] for g in waves}
+    for name,values in sorted(labels.items()):
+        count=len(values)
+        sectors[name]=dict(count=count,up=sum(r>0 for r in values),down=sum(r<0 for r in values),
+                           median_pct=round(median(values),2) if count>=5 else None,
+                           resonance=name in active if count>=5 else None)
+    wanted=targets(snapshot,m,end,base,days)
+    keep=set(wanted)|{r['symbol'] for r in displayed}
+    for item in (snapshot.get('research_focus') or {}).get('items') or []:
+        if item.get('market')==m and item.get('symbol'):
+            s=canonical(str(item['symbol']),m)
+            if equity(s,'',m):
+                keep.add(s)
+    for group in ('steady','swing'):
+        keep.update(r['symbol'] for r in slow[group])
+    enriched={}
+    for row in rows:
+        name=row.get('sector')
+        ret=row['return_pct']
+        peers=labels.get(name,[])
+        comparable=len(peers)>=5
+        symbol=row['symbol']
+        enriched[symbol]=dict(
+            name=row['name'][:64],sector=name,sector_source=row.get('sector_source'),
+            sector_asof=row.get('sector_asof'),close=row['price'],return_pct=ret,
+            market_excess_pp=round(ret-market_median,2),peer_count=len(peers) if name else None,
+            sector_excess_pp=round(ret-median(peers),2) if comparable else None,
+            sector_percentile=round(pct(peers,ret),1) if comparable else None,
+            resonance=name in active if comparable else None,
+            report_match=report_link(wanted.get(symbol),row),
+            missing_reason=None if comparable else 'insufficient_peers' if name else 'unclassified')
+    eligible=[s for s,x in enriched.items() if x['sector_excess_pp'] is not None]
+    def top(sign):
+        return sorted((s for s in eligible if sign*enriched[s]['sector_excess_pp']>0),
+                      key=lambda s:(-sign*enriched[s]['sector_excess_pp'],s))[:10]
+    leaders,laggards=top(1),top(-1)
+    keep.update(leaders+laggards)
+    absent=dict(return_pct=None,sector_excess_pp=None,sector_percentile=None,
+                resonance=None,report_match='unavailable',missing_reason='not_in_aligned_close_pool')
+    return dict(sector_statistics=sectors,sector_resonance=waves,
+                peer_comparable=len(eligible),peer_leaders=leaders,peer_laggards=laggards,
+                by_symbol={s:enriched.get(s,absent) for s in sorted(keep)})
+
+def missing(m,end,base,reason):
+    return dict(market=m,session_date=str(end),baseline_date=str(base),quality='missing',
+                stale=True,missing_reason=reason,sector_resonance=None,by_symbol=None,slow_trend=None)
+
+
+def market_context(root,snapshot,m,days,now):
+    end=endpoint(m,now)
+    base=period_base(m,end,days)
+    if snapshot.get('session_date',{}).get(m)!=str(end):
+        return missing(m,end,base,'parent_session_missing_or_not_latest_complete')
+    book,reason=frozen(root,m,end,now)
+    if reason:
+        return missing(m,end,base,reason)
+    slow=public_slow(book)
+    capture={}
+    inputs=load_panel(root,m,end,cutoff=now,frozen_history=book['data'])
+    board=close_board(root,m,end,days,100,inputs,capture=capture)
+    meta=board['meta'][m]
+    if meta['pending']:
+        return dict(missing(m,end,base,'insufficient_aligned_closes'),slow_trend=slow,quality='partial')
+    detail=describe(**capture,m=m,snapshot=snapshot,end=end,base=base,days=days,slow=slow,
+                    displayed=board['markets'][m])
+    partial=detail['peer_comparable']<meta['counts']['valid']
+    return dict(market=m,session_date=str(end),baseline_date=str(base),stale=False,
+                quality='partial' if partial else 'ok',
+                missing_reason='some_industries_missing_or_below_minimum' if partial else None,
+                valid=meta['counts']['valid'],classified=meta['sector_coverage'],
+                market_median_pct=meta['median_pct'],slow_trend=slow,**detail)
+
+
+def build(root,snapshot,days,*,preview=False):
+    cutoff=datetime.fromisoformat(snapshot['generated_at'])
+    if cutoff.tzinfo is None:
+        raise ValueError('expected aware snapshot cutoff')
+    markets={}
+    for m in VENUES:
+        try:
+            data=market_context(root,snapshot,m,days,cutoff)
+            encode(data)
+            markets[m]=data
+        except Exception as exc:
+            LOG.warning('Equity context %s not available (%s)',m,type(exc).__name__)
+            end=endpoint(m,cutoff)
+            markets[m]=missing(m,end,period_base(m,end,days),'invalid_or_unavailable_inputs')
+    states={r['quality'] for r in markets.values()}
+    quality=next(iter(states)) if len(states)==1 else 'partial'
+    return dict(schema_version='1.0',snapshot_id='equity-'+snapshot['snapshot_id'],
+                parent_snapshot_id=None if preview else snapshot['snapshot_id'],
+                generated_at=snapshot['generated_at'],archive_date=snapshot['archive_date'],
+                run_kind='standalone_preview' if preview else snapshot.get('run_kind','scheduled'),
+                period=PERIODS[days],window_days=days,
+                window='previous_trading_close' if days==1 else 'calendar_days_to_previous_open_session',
+                quality=quality,stale=any(v['stale'] for v in markets.values()),markets=markets,
+                methodology=dict(scope='Trend close equity candidates, not full market. All signed returns before display limits.',
+                    source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares.',
+                    price_basis='price change only; adjustment not unified. No dividend reinvestment.',
+                    sector_resonance='n>=5, up>n/2 and median return > max(0,market median). UI shows first 3.',
+                    peer_includes_self=True,sector_excess_pp='stock return minus full sector median in percentage points',
+                    sector_percentile='within-sector midrank 0..100, including flat and negative returns',
+                    slow_trend='Latest frozen UI groups, max 10 each. 20/60 calendar days regardless of report period. MA and drawdown use trading sessions.',
+                    industry_percentile='slow signal only: mean of 20d and 60d peer percentiles, not the report window',
+                    by_symbol='UI rising top 100, matched report & focus symbols, displayed slow groups and signed peer extremes. Null does not imply zero.',
+                    join='market + canonical listed symbol + session. Only report_match=aligned may describe the parent return. Other rows are independent close comparisons.',
+                    peer_extremes='sorted by excess, not absolute direction or causal alpha'),
+                research_instructions=GUIDE)
+
+
+def compact(market):
+    if not market['by_symbol']:
+        return {k:market[k] for k in ('session_date','quality','missing_reason')}
+    slow=market['slow_trend']
+    summary={k:market[k] for k in ('session_date','baseline_date','valid','classified','peer_comparable')}
+    summary['sector_resonance']=market['sector_resonance'][:3]
+    summary['slow_trend']={g:[r['symbol'] for r in slow[g][:3]] for g in ('steady','swing')}
+    summary['peer_leaders']={s:market['by_symbol'][s]['sector_excess_pp'] for s in market['peer_leaders'][:3]}
+    summary['peer_laggards']={s:market['by_symbol'][s]['sector_excess_pp'] for s in market['peer_laggards'][:3]}
+    return summary
+
+
+def _reference(detail,days):
+    raw=encode(detail)
+    link=dict(period=detail['period'],quality=detail['quality'],stale=detail['stale'],
+              branch='agent-data',path=relative_path(days,detail['archive_date']),
+              sha256=hashlib.sha256(raw).hexdigest())
+    return raw,link
+
+
+def pack(root,output,snapshot,days,limit):
+    """Write a linked public supplement before the parent is frozen."""
+    from generate_agent_snapshot import atomically_write
+    original=encode(snapshot)
+    # Old standalone exporters may not have a parent id or cutoff. Never guess one.
+    if not all(k in snapshot for k in ('archive_date','snapshot_id','session_date','generated_at')):
+        return original
+    if (output/FOLDERS[days]/(snapshot['archive_date']+'.json')).exists():
+        raise ValueError('refusing to replace frozen equity context')
+    detail=build(root,snapshot,days)
+    if len(encode(detail))>MAX_DETAIL:
+        raise ValueError('equity context exceeds bounded size')
+    summary={m:compact(v) for m,v in detail['markets'].items()}
+    rich=dict(markets=summary,research_instructions=GUIDE,
+              peer_leader_unit='sector_excess_pp',slow_window='20/60 calendar days')
+    parent=dict(snapshot)
+    raw,ref=_reference(detail,days)
+
+    def fit(fields):
+        return encode(dict(parent,equity_context=dict(ref,**fields)))
+
+    if len(fit(rich))>limit and days!=1:
+        # Keep every published exclusion sample accessible, even when diagnostics grow.
+        extras={}
+        health=[]
+        for h in snapshot.get('source_health',[]):
+            h=dict(h)
+            rows=h.get('excluded_candidates') or []
+            if len(rows)>3:
+                extras[h['domain']]=rows
+                h.update(excluded_candidates=rows[:3],excluded_sample_size=len(rows),
+                         full_sample_in='equity_context.excluded_samples.'+h['domain'])
+            health.append(h)
+        if extras:
+            parent['source_health']=health
+            detail['excluded_samples']=extras
+            raw,ref=_reference(detail,days)
+    if len(fit({}))>limit and (parent.get('market_extensions') or {}).get('schema_version'):
+        # Previously embedded, already public. Keep a dated copy, not a link to live data.
+        block=parent['market_extensions']
+        detail['market_extensions']=block
+        parent['market_extensions']={k:block[k] for k in
+            ('schema_version','snapshot_id','generated_at','quality','stale') if k in block}
+        parent['market_extensions'].update(detail_in='equity_context.market_extensions')
+        raw,ref=_reference(detail,days)
+    for fields in (rich,dict(research_instructions=GUIDE),{}):
+        data=fit(fields)
+        if len(data)<=limit:
+            break
+    else:
+        raise ValueError('snapshot exceeds byte budget after splitting public supplements')
+    if len(raw)>MAX_DETAIL:
+        raise ValueError('equity context exceeds bounded size')
+    # Precondition: generate() checked that the parent archive does not exist.
+    # The publisher holds the writer lock. Retry can replace an unpublished orphan only.
+    atomically_write(output/ref['path'].removeprefix('agent/v1/'),raw)
+    return data
+
+
+def validate_link(snapshot,days,raw):
+    ref=snapshot['equity_context']
+    detail=json.loads(raw)
+    if (snapshot.get('period','daily')!=PERIODS[days] or ref.get('period')!=PERIODS[days]
+            or ref.get('quality')!=detail.get('quality') or ref.get('stale')!=detail.get('stale')
+            or ref.get('branch')!='agent-data' or ref.get('path')!=relative_path(days,snapshot['archive_date'])
+            or hashlib.sha256(raw).hexdigest()!=ref.get('sha256')
+            or detail.get('archive_date')!=snapshot['archive_date']
+            or detail.get('parent_snapshot_id')!=snapshot['snapshot_id']
+            or detail.get('generated_at')!=snapshot['generated_at']
+            or detail.get('period')!=PERIODS[days] or detail.get('window_days')!=days
+            or set(detail.get('markets',{}))!=set(VENUES)):
+        raise ValueError('equity context archive link mismatch')
+    if (snapshot.get('market_extensions') or {}).get('detail_in') and not detail.get('market_extensions'):
+        raise ValueError('missing market extensions in supplement')
+    for health in snapshot.get('source_health',[]):
+        if health.get('full_sample_in'):
+            sample=detail.get('excluded_samples',{}).get(health['domain'],[])
+            if len(sample)!=health.get('excluded_sample_size') or sample[:3]!=health['excluded_candidates']:
+                raise ValueError('excluded sample archive mismatch')
+    for m,v in detail['markets'].items():
+        if v['quality']!='missing' and v['session_date']!=snapshot['session_date'].get(m):
+            raise ValueError('equity context market date mismatch')
+        if ref.get('markets') and compact(v)!=ref['markets'].get(m):
+            raise ValueError('equity context summary mismatch')
+
+
+def linked_paths(output,snapshot,days):
+    ref=snapshot.get('equity_context') or {}
+    if not ref.get('path'):
+        return set()
+    expected=relative_path(days,snapshot['archive_date'])
+    raw=(output/expected.removeprefix('agent/v1/')).read_bytes()
+    validate_link(snapshot,days,raw)
+    return {expected}
+
+
+def previews(root,output,now):
+    """Separate namespace, no simulated main snapshot or access to user data."""
+    from generate_agent_snapshot import immutably_create
+    now=now.astimezone(BJT)
+    paths=[]
+    for days,period in PERIODS.items():
+        day=str(now.date())
+        path=output/'equity_context/preview'/day/(period+'.json')
+        if not path.exists():
+            parent=dict(archive_date=day,generated_at=now.isoformat(timespec='seconds'),
+                        snapshot_id=f'preview-{period}-{day}-{int(now.timestamp())}',
+                        session_date={m:str(endpoint(m,now)) for m in VENUES})
+            payload=build(root,parent,days,preview=True)
+            raw=encode(payload)
+            if payload['stale'] or len(raw)>MAX_DETAIL:
+                raise ValueError('preview incomplete')
+            immutably_create(path,raw)
+        paths.append(path)
+    return paths

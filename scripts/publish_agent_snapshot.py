@@ -18,6 +18,7 @@ from generate_agent_period_snapshot import generate as generate_period
 from agent_market_scan import scan as scan_agent_market
 from agent_research_focus import write_focus
 from agent_market_extensions import write_extensions
+from agent_equity_context import linked_paths, validate_link, relative_path, FOLDERS, PERIODS
 from collect_agent_market_context import collect as collect_market_context
 from collect_agent_commodities import collect as collect_commodities
 
@@ -50,11 +51,14 @@ def verify_remote(repo, paths, archive_date):
     """Read back from the explicitly fetched origin/agent-data, not local HEAD."""
     git(repo, 'fetch', 'origin', 'refs/heads/agent-data:refs/remotes/origin/agent-data')
     verified = []
+    remote = {}
     for path in sorted(paths):
         if not path.endswith('.json'):
             continue
-        raw = git(repo, 'show', 'refs/remotes/origin/agent-data:' + path)
+        raw = subprocess.run(['git','-C',str(repo),'show','refs/remotes/origin/agent-data:'+path],
+                             check=True,capture_output=True,timeout=45).stdout
         data = json.loads(raw)
+        remote[path] = raw
         if path.startswith('agent/v1/history/'):
             if data.get('archive_date') != archive_date or path != f'agent/v1/history/{archive_date}.json':
                 raise ValueError('remote archive_date/path mismatch')
@@ -67,6 +71,18 @@ def verify_remote(repo, paths, archive_date):
         if data != local:
             raise ValueError('remote JSON differs from committed local artifact: ' + path)
         verified.append(path)
+    for days, folder in FOLDERS.items():
+        parent = f'agent/v1/{folder}/{archive_date}.json'
+        if parent not in remote:
+            continue
+        snapshot = json.loads(remote[parent])
+        if days != 1 and (snapshot.get('archive_date')!=archive_date or snapshot.get('period')!=PERIODS[days]):
+            raise ValueError('period archive date or period mismatch')
+        if (snapshot.get('equity_context') or {}).get('path'):
+            detail = relative_path(days, archive_date)
+            if detail not in remote:
+                raise ValueError('missing linked equity context in publication')
+            validate_link(snapshot, days, remote[detail])
     return verified
 
 
@@ -114,6 +130,7 @@ def publish(root, crypto_db, repo, preview_periods=False, daily_only=False, peri
                     snapshot, size = generate(root, crypto_db, output, now, require_daily_ready=True)
                     from modules.quant.export import write as write_quant
                     allowed.update(write_quant(root,output,now))
+                allowed.update(linked_paths(output, snapshot, 1))
                 allowed.update({"agent/v1/latest.json", f"agent/v1/history/{now.date().isoformat()}.json",
                                 f"agent/v1/health/{now.date().isoformat()}.json"})
                 published.append((snapshot["snapshot_id"], size))
@@ -134,6 +151,7 @@ def publish(root, crypto_db, repo, preview_periods=False, daily_only=False, peri
                     from modules.quant.export import write as write_quant
                     allowed.update(write_quant(root,output,now,days))
                 folder = "weekly" if days == 7 else "monthly"
+                allowed.update(linked_paths(output, snapshot, days))
                 allowed.add(f"agent/v1/{folder}/{now.date().isoformat()}.json")
                 published.append((snapshot["snapshot_id"], size))
         if not focus_only:

@@ -926,13 +926,17 @@ def generate(root, crypto_db, output, now=None, require_daily_ready=False):
             from modules.quant.export import budget_reference
             snapshot['quant_signals']=budget_reference(snapshot['quant_signals'])
             data=(json.dumps(snapshot,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
-        if len(data) > MAX_BYTES:
-            raise ValueError(f"snapshot exceeds {MAX_BYTES} bytes")
         if not snapshot["overview"]["macro"] and not any(x["candidate_universe"] for x in snapshot["overview"]["markets"]):
             raise ValueError("no usable market data; latest not updated")
+        from agent_equity_context import pack
+        data = pack(root, output, snapshot, 1, MAX_BYTES)
+        if len(data) > MAX_BYTES:
+            raise ValueError(f"snapshot exceeds {MAX_BYTES} bytes")
         immutably_create(archive, data)
         data = archive.read_bytes()
         json.loads(data)
+    from agent_equity_context import linked_paths
+    linked_paths(output, json.loads(data), 1)
     write_health(json.loads(data), output, now)
     atomically_write(output / "latest.json", data)
     return json.loads(data), len(data)

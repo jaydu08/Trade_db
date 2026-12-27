@@ -568,10 +568,14 @@ def generate(root, crypto_db, output, days, now=None, scores=None):
             from modules.quant.export import budget_reference
             snapshot['quant_signals']=budget_reference(snapshot['quant_signals'])
             data=(json.dumps(snapshot,ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n').encode()
+        from agent_equity_context import pack
+        data = pack(root, output, snapshot, days, MAX_BYTES)
         if len(data) > MAX_BYTES:
             raise ValueError(f'period snapshot exceeds {MAX_BYTES} bytes: {len(data)}')
         immutably_create(archive, data)
         data = archive.read_bytes()
+    from agent_equity_context import linked_paths
+    linked_paths(output, json.loads(data), days)
     return json.loads(data), len(data)
 
 

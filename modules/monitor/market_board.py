@@ -102,7 +102,7 @@ def clean_tags(text):
                       if x.strip() not in ('','LLM不可用','搜索无结果','暂无新闻催化','unknown','Unknown'))[:160]
 
 
-def load_panel(root,m,end):
+def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
     """One bounded read of public market columns. Never substitute ingestion date for US close."""
     lo=period_base(m,end,180)
     start,stop=str(lo),str(end+timedelta(days=int(m=='US')))
@@ -125,9 +125,13 @@ def load_panel(root,m,end):
         return calendar[raw,history]
     with closing(sqlite3.connect(f'file:{root}/data/ledger.db?mode=ro',uri=True,timeout=2)) as db:
         db.execute('BEGIN')
+        # The Agent must never read a later backfill or a live replacement of a frozen panel.
+        at=(cutoff.isoformat(),) if cutoff is not None else ()
+        dated=' AND julianday(updated_at)<=julianday(?)' if at else ''
+        seeded=' AND julianday(created_at)<=julianday(?)' if at else ''
         for raw,s,name,price,amt,src,tag in db.execute("""SELECT date,symbol,name,close,amount,source,catalyst_tags
                 FROM trenddailybar WHERE date BETWEEN ? AND ? AND market=? AND close>0
-                ORDER BY date,id""",(start,stop,m)):
+                """+dated+" ORDER BY date,id",(start,stop,m,*at)):
             if src not in PRIORITY or not s or not isinstance(price,(float,int)) or not math.isfinite(price):
                 continue
             day=session(raw,src=='trend_pool_history_backfill')
@@ -149,12 +153,12 @@ def load_panel(root,m,end):
                 names[key]=name
             if tag and src=='heatmap':
                 tags[key]=(day,clean_tags(tag))
-        for raw,s in db.execute('SELECT date,symbol FROM trendseedpool WHERE market=? AND date BETWEEN ? AND ?',(m,start,stop)):
+        for raw,s in db.execute('SELECT date,symbol FROM trendseedpool WHERE market=? AND date BETWEEN ? AND ?'+seeded,(m,start,stop,*at)):
             day=session(raw)
             if day:
                 seed[canonical(s,m)].add(day)
     slow=root/'data/slow_trend'
-    hist=read_file(slow/f'{m}.history.json')
+    hist=read_file(slow/f'{m}.history.json') if cutoff is None else (frozen_history or {})
     if hist.get('session_date')==str(end) and hist.get('market')==m:
         dates=sessions(m,end,60)
         for row in hist.get('rows',[]):
@@ -167,7 +171,7 @@ def load_panel(root,m,end):
             for d,p in zip(dates,row['prices'],strict=True):
                 amount=row.get('amount') if d==end else None
                 panel[k][d]=(p,amount if isinstance(amount,(int,float)) and math.isfinite(amount) and amount>0 else None,6,'Tencent EOD')
-    long=read_file(slow/f'{m}.long.json')
+    long=read_file(slow/f'{m}.long.json') if cutoff is None else {}
     if long.get('session_date')==str(end):
         for k,prices in long.get('rows',{}).items():
             if k not in panel or lo in panel[k] or not isinstance(prices,dict):
@@ -185,13 +189,13 @@ def load_panel(root,m,end):
                 day=session(raw,True)
                 if day:
                     panel[k].setdefault(day,(value,None,0,'Yahoo close'))
-    board=read_file(slow/f'{m}.json')
+    board=read_file(slow/f'{m}.json') if cutoff is None else {}
     evidence={r['symbol']:r for r in board.get('items',[])+board.get('swing',[])
               if board.get('session_date')==str(end) and board.get('version')==VERSION}
     return panel,seed,names,cap,info,tags,quality,evidence
 
 
-def close_board(root,m,end,days,limit,inputs=None):
+def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
     panel,seed,names,caps,sectors,tags,stats,evidence=inputs or load_panel(root,m,end)
     stats=stats.copy()
     base=period_base(m,end,days)
@@ -236,6 +240,9 @@ def close_board(root,m,end,days,limit,inputs=None):
         if len(group)>=5 and up>len(group)/2 and median(group)>max(0,med):
             waves.append(dict(name=label,up=up,count=len(group),median_pct=round(median(group),2)))
     waves.sort(key=lambda r:(-r['median_pct'],-r['count'],r['name']))
+    if capture is not None:
+        # The denominator includes flat and declining shares, before display limits.
+        capture.update(rows=rows,groups=groups,waves=waves)
     winners=[]
     for r in rows:
         if r['return_pct']<=0:
