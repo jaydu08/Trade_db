@@ -26,7 +26,7 @@ class Tools:
     @staticmethod
     def database_search(query: str) -> str:
         """查询本地数据库（公司简介、产业链）"""
-        logger.info(f"Tool: Searching DB for '{query}'")
+        logger.info("Tool: Searching DB")
         try:
             results = profile_syncer.search_companies(query, n_results=5)
             if not results:
@@ -76,7 +76,7 @@ class ReactAgent:
         """
         执行 Agent 循环
         """
-        logger.info(f"Agent started for input: {user_input[:50]}...")
+        logger.info("Agent started")
         
         import datetime
         current_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -137,7 +137,6 @@ Final Answer: ...
                     logger.error(f"LLM Call Failed: {e}")
                     return f"Agent 思考过程中发生错误: {e}"
                 
-                logger.info(f"LLM Response: {response[:200]}...")
                 messages.append({"role": "assistant", "content": response})
                 
                 # 2. 解析 Action (Fuzzy Logic)
@@ -154,21 +153,21 @@ Final Answer: ...
                 
                 if search_match:
                     query = search_match.group(1).strip().strip('"').strip("'")
-                    logger.info(f"Fuzzy Exec: web_search '{query}'")
+                    logger.info("Fuzzy Exec: web_search")
                     obs = self.tools["web_search"](query)
                     messages.append({"role": "user", "content": f"Observation: {obs}"})
                     tool_executed = True
                     
                 elif quote_match:
                     symbol = quote_match.group(1).strip().strip('"').strip("'")
-                    logger.info(f"Fuzzy Exec: get_quote '{symbol}'")
+                    logger.info("Fuzzy Exec: get_quote")
                     obs = self.tools["get_quote"](symbol)
                     messages.append({"role": "user", "content": f"Observation: {obs}"})
                     tool_executed = True
                     
                 elif db_match:
                     query = db_match.group(1).strip().strip('"').strip("'")
-                    logger.info(f"Fuzzy Exec: database_search '{query}'")
+                    logger.info("Fuzzy Exec: database_search")
                     obs = self.tools["database_search"](query)
                     messages.append({"role": "user", "content": f"Observation: {obs}"})
                     tool_executed = True

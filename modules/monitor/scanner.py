@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from modules.monitor.repository import WatchlistRepository
 from modules.monitor.notifier import Notifier
-from core.llm import structured_output, simple_prompt
+from core.llm import get_llm_client, structured_output, simple_prompt
 from core.db import get_collection
 import hashlib
 # Import Tools to use the enhanced web_search
@@ -358,12 +358,13 @@ class MonitorService:
                 
             except Exception as llm_e:
                 logger.error(f"LLM Structured output failed: {llm_e}")
-                fallback_prompt = f"{user_prompt}\n直接给出1句话原因，不要任何其他字。"
                 reason_text = ""
-                try:
-                    reason_text = simple_prompt(fallback_prompt)
-                except Exception as e2:
-                    logger.warning(f"LLM simple fallback failed for {symbol}: {e2}")
+                # Flash 只请求一次。结构化归因失败时直接用本地新闻。
+                if not get_llm_client().flash_only:
+                    try:
+                        reason_text = simple_prompt(f"{user_prompt}\n直接给出1句话原因，不要任何其他字。")
+                    except Exception as e2:
+                        logger.warning(f"LLM simple fallback failed for {symbol}: {e2}")
 
                 cleaned_reason = str(reason_text or "").strip()
                 if not cleaned_reason:

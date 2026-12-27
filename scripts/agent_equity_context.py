@@ -517,6 +517,12 @@ def pack(root,output,snapshot,days,limit):
     if (output/FOLDERS[days]/(snapshot['archive_date']+'.json')).exists():
         raise ValueError('refusing to replace frozen equity context')
     detail=build(root,snapshot,days)
+    event_raw=None
+    if (root/'data/daily_catalysts').is_dir():
+        import agent_stock_events as leads
+        event_raw=leads.encode(leads.build(root,snapshot,days))
+        detail['stock_events']=leads.reference(days,snapshot['archive_date'],event_raw)
+        leads.validate(snapshot,days,detail['stock_events'],event_raw)
     bound_detail(detail)
     summary={m:compact(v) for m,v in detail['markets'].items()}
     rich=dict(markets=summary,research_instructions=GUIDE,
@@ -553,6 +559,8 @@ def pack(root,output,snapshot,days,limit):
     validate_link(json.loads(data),days,raw)
     # Precondition: generate() checked that the parent archive does not exist.
     # The publisher holds the writer lock. Retry can replace an unpublished orphan only.
+    if event_raw is not None:
+        atomically_write(output/detail['stock_events']['path'].removeprefix('agent/v1/'),event_raw)
     atomically_write(output/ref['path'].removeprefix('agent/v1/'),raw)
     return data
 
@@ -595,6 +603,17 @@ def validate_link(snapshot,days,raw):
         raise ValueError('equity context summary mismatch')
 
 
+def event_path(snapshot,days,detail,read):
+    if 'stock_events' not in detail:
+        return set()
+    import agent_stock_events as leads
+    path=leads.relative_path(days,snapshot['archive_date'])
+    # Never dereference an untrusted path from a supplement.
+    raw=read(path)
+    leads.validate(snapshot,days,detail['stock_events'],raw)
+    return {path}
+
+
 def linked_paths(output,snapshot,days):
     ref=snapshot.get('equity_context') or {}
     if not ref.get('path'):
@@ -602,7 +621,8 @@ def linked_paths(output,snapshot,days):
     expected=relative_path(days,snapshot['archive_date'])
     raw=(output/expected.removeprefix('agent/v1/')).read_bytes()
     validate_link(snapshot,days,raw)
-    return {expected}
+    return {expected} | event_path(snapshot,days,json.loads(raw),
+                                   lambda path:(output/path.removeprefix('agent/v1/')).read_bytes())
 
 
 def previews(root,output,now):

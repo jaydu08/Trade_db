@@ -89,7 +89,7 @@ class DataManager:
         """
         并发调用可用搜索源，失败自动降级并缓存。
         """
-        logger.info(f"DataManager executing concurrent search for: '{query}'")
+        logger.info("DataManager executing concurrent search")
 
         if not self.active_search_providers:
             return "本地未配置任何有效的搜索引擎 (如 SearXNG, Tavily 等)。"

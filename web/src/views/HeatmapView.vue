@@ -13,6 +13,15 @@ interface HeatmapItem {
   amount: number
   market_cap: number
   catalyst_tags: string
+  catalyst_event?: {
+    title: string
+    summary_zh?: string
+    discovery?: 'deepseek_search'
+    date: string
+    url: string
+    source: string
+    kind: string
+  } | null
   industry_label?: string
   trend_score?: number
   signal_strength?: number
@@ -43,7 +52,7 @@ const message = ref('')
 let comparisonRequestId=0
 const tradingDays = ref<string[]>([])
 const items = ref<HeatmapItem[]>([])
-const peerRanked = computed(() => items.value.some(i => i.strategy_version === 'daily-7'))
+const peerRanked = computed(() => items.value.some(i => ['daily-7','daily-8'].includes(i.strategy_version || '')))
 const hasRelative = computed(() => peerRanked.value || items.value.some(i => i.peer_excess_pp != null))
 const boardSource = ref('')
 const trendItems = ref<HeatmapItem[]>([])
@@ -193,9 +202,28 @@ function formatDate(v?: string) {
 }
 
 function rowTags(row: HeatmapItem) {
-  const tag = (row.catalyst_tags || '').split('|').map(x=>x.trim()).filter(x=>!['LLM不可用','搜索无结果','暂无新闻催化'].includes(x)).join(' · ')
-  if (tag && !['LLM不可用', '搜索无结果'].includes(tag)) return tag
-  return row.industry_label || '暂无已核实催化'
+  return (row.catalyst_tags || '').split(/[|·]/).map(x=>x.trim())
+    .filter(x=>x && !/^(DailyRank|LLM不可用|搜索无结果|暂无新闻催化|一字涨停|涨停板|温和上涨)/i.test(x)).join(' · ')
+}
+
+function eventTitle(row: HeatmapItem) {
+  const title = row.catalyst_event?.title || ''
+  if (!row.name || !title.startsWith(row.name)) return title
+  const short = title.slice(row.name.length).replace(/^[：: ]+/, '')
+  if (short.length <= 5 || !/^[：: ]/.test(title.slice(row.name.length))) return title
+  if (short.startsWith(row.name)) {
+    const topic = short.slice(row.name.length).replace(/^(?:控股)?(?:股份)?有限公司关于|^关于/, '')
+    if (topic.length >= 6) return topic
+  }
+  return short
+}
+
+function fallbackInfo(row: HeatmapItem) {
+  const sector = row.peer_sector || row.industry_label || ''
+  if (!hasRelative.value && row.relative_strength_pct != null && row.relative_strength_basis) {
+    return [sector, '相对' + row.relative_strength_basis + ' ' + excess(row.relative_strength_pct)].filter(Boolean).join(' · ')
+  }
+  return sector || '—'
 }
 
 function handleDateChange(val: string) {
@@ -272,11 +300,12 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
         </details>
         <el-table :empty-text="message || '暂无当日精选'" :data="items" v-loading="loading" size="small" class="compact-table">
           <el-table-column v-if="!compact" prop="rank" label="#" width="42" align="center" />
-          <el-table-column :label="compact ? '标的 / 资料' : '标的'" :min-width="compact ? 115 : 138" show-overflow-tooltip>
+          <el-table-column :label="compact ? '标的 / 资料' : '标的'" :min-width="compact ? 90 : 125">
             <template #default="{ row }">
-              <button v-if="compact" class="stock-cell profile-link" @click="emit('select-stock', { symbol: row.raw_symbol || row.symbol, name: row.name, market: activeMarket, catalyst_tags: rowTags(row) === '暂无已核实催化' ? '' : rowTags(row) })">
+              <button v-if="compact" class="stock-cell profile-link" @click="emit('select-stock', { symbol: row.raw_symbol || row.symbol, name: row.name, market: activeMarket, catalyst_tags: '' })">
                 <span class="symbol">{{ row.symbol }} ↗</span>
                 <span class="name">{{ row.name }}</span>
+                <small class="amount-mobile">成交 {{ formatAmount(row.amount, activeMarket) }}</small>
               </button>
               <div v-else class="stock-cell">
                 <span class="symbol">{{ row.symbol }}</span>
@@ -286,18 +315,20 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
           </el-table-column>
           <el-table-column v-if="!compact" label="公司" width="76">
             <template #default="{ row }">
-              <button class="profile-link" @click="emit('select-stock', { symbol: row.raw_symbol || row.symbol, name: row.name, market: activeMarket, catalyst_tags: rowTags(row) === '暂无已核实催化' ? '' : rowTags(row) })">了解 ↗</button>
+              <button class="profile-link" @click="emit('select-stock', { symbol: row.raw_symbol || row.symbol, name: row.name, market: activeMarket, catalyst_tags: '' })">了解 ↗</button>
             </template>
           </el-table-column>
-          <el-table-column label="收盘价" :width="compact ? 76 : 88" align="right">
+          <el-table-column v-if="!compact" label="收盘价" width="88" align="right">
             <template #default="{ row }">{{ row.close ? Number(row.close).toFixed(2) : '-' }}</template>
           </el-table-column>
-          <el-table-column label="涨幅" width="78" align="right">
+          <el-table-column :label="compact ? '收盘 / 涨幅' : '涨幅'" :width="compact ? 81 : 78" align="right">
             <template #default="{ row }">
+              <div v-if="compact">{{ row.close ? Number(row.close).toFixed(2) : '—' }}</div>
               <span :class="pctClass(row.change_pct)">{{ formatPct(row.change_pct) }}</span>
+              <small v-if="compact" class="amount-mobile">市值 {{ formatCap(row.market_cap, activeMarket) }}</small>
             </template>
           </el-table-column>
-          <el-table-column v-if="hasRelative" label="同行 / 基准超额" width="122" align="right">
+          <el-table-column v-if="hasRelative && !compact" label="同行 / 基准超额" width="122" align="right">
             <template #default="{ row }">
               <div class="metric-stack" :title="comparisons(row)">
                 <span :class="row.peer_excess_pp == null ? '' : pctClass(row.peer_excess_pp)">{{ excess(row.peer_excess_pp) }}</span>
@@ -305,7 +336,7 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="成交/市值" width="122" align="right">
+          <el-table-column v-if="!compact" label="成交/市值" width="122" align="right">
             <template #default="{ row }">
               <div class="metric-stack">
                 <span>{{ formatAmount(row.amount, activeMarket) }}</span>
@@ -313,9 +344,22 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="催化标签" min-width="150" show-overflow-tooltip>
+          <el-table-column :min-width="compact ? 122 : 230">
+            <template #header>
+              <span title="交易日及之前 4 个自然日，截止当地收盘。仅列相关报道或公告，无法据此确定涨跌原因。">近期事件 · 近 5 天</span>
+            </template>
             <template #default="{ row }">
-              <span class="catalyst-text">{{ rowTags(row) }}</span>
+              <a v-if="row.catalyst_event" class="event-link" target="_blank" rel="noopener noreferrer"
+                 :href="row.catalyst_event.url" :title="row.catalyst_event.title">
+                <span v-if="row.catalyst_event.summary_zh?.trim()" class="event-summary">
+                  <em>摘要</em>{{ row.catalyst_event.summary_zh.trim() }}
+                </span>
+                <span v-else>{{ eventTitle(row) }}</span>
+                <small>{{ row.catalyst_event.date.slice(5) }} · {{ row.catalyst_event.source }} ↗</small>
+              </a>
+              <div v-else class="event-empty">
+                <span>{{ fallbackInfo(row) }}</span><small>暂无可核实事件</small>
+              </div>
             </template>
           </el-table-column>
         </el-table>
@@ -356,7 +400,7 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
           <el-table-column label="主线/价格日" min-width="164" show-overflow-tooltip>
             <template #default="{ row }">
               <div class="trend-meta">
-                <span class="catalyst-text">{{ rowTags(row) }}</span>
+                <span class="catalyst-text">{{ rowTags(row) || row.industry_label || '—' }}</span>
                 <span>{{ formatDate(row.price_date) }} · {{ row.days_on_list || 1 }}d</span>
               </div>
             </template>
@@ -473,6 +517,19 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
   font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.2;
+}
+.amount-mobile { display:block; color:var(--text-secondary); font-size:10px; line-height:1.4; }
+.event-link, .event-empty { display: block; font-size: 13px; line-height: 1.4; text-decoration: none; color: var(--text-primary); }
+.event-link span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; word-break: normal; overflow-wrap: anywhere; }
+.event-link .event-summary { display: block; }
+.event-summary em { margin-right: 4px; font-size: 11px; font-style: normal; color: var(--text-secondary); }
+.event-link:hover span { color: var(--primary, #25513b); text-decoration: underline; }
+.event-link small, .event-empty small { display:block; color: var(--text-secondary); margin-top: 2px; font-size: 11px; }
+.event-empty { color: var(--text-secondary); }
+@media (max-width: 620px) {
+  .event-link, .event-empty { font-size: 12px; }
+  .event-link span { -webkit-line-clamp: 3; }
+  .compact-table :deep(.cell) { padding: 0 4px; }
 }
 .catalyst-text {
   font-size: 12px;

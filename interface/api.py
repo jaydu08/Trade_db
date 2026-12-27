@@ -1768,9 +1768,10 @@ def get_heatmap(
 
     target_date = dt.date.fromisoformat(date)
     from modules.analysis.tg_daily_board import read_board
+    from modules.monitor.daily_catalyst import attach_daily_catalysts
     archived = read_board(market, target_date)
     if archived:
-        return archived
+        return attach_daily_catalysts(archived)
 
     with Session(db_manager.ledger_engine) as session:
         stmt = (
@@ -1801,8 +1802,8 @@ def get_heatmap(
     # Enrich with market cap (lightweight - only 5~10 items)
     _enrich_heatmap_market_cap(items, market)
 
-    return {"date": date, "market": market, "items": items,
-            "board_source": "legacy_heatmap_selection"}
+    return attach_daily_catalysts({"date": date, "market": market, "items": items,
+                                   "board_source": "legacy_heatmap_selection"})
 
 
 

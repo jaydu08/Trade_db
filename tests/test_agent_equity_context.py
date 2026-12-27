@@ -169,6 +169,7 @@ class TestEquityContext(unittest.TestCase):
         self.assertEqual(ctx.linked_paths(self.out,{'snapshot_id':'legacy'},1),set())
 
     def test_first_push_failure_keeps_main_and_detail_together(self):
+        (self.root/'data/daily_catalysts').mkdir()
         repo=self.root/'public'
         remote=self.root/'remote.git'
         subprocess.run(['git','init','--bare',str(remote)],check=True,capture_output=True)
@@ -212,7 +213,13 @@ class TestEquityContext(unittest.TestCase):
             parent=json.loads(git(repo,'show','origin/agent-data:agent/v1/history/2026-12-25.json'))
             link=parent['equity_context']['path']
             self.assertEqual(link,'agent/v1/equity_context/history/2026-12-25.json')
-            self.assertEqual(json.loads(git(repo,'show','origin/agent-data:'+link))['parent_snapshot_id'],'example')
+            detail=json.loads(git(repo,'show','origin/agent-data:'+link))
+            self.assertEqual(detail['parent_snapshot_id'],'example')
+            events=detail['stock_events']['path']
+            self.assertEqual(events,'agent/v1/stock_events/history/2026-12-25.json')
+            self.assertEqual(json.loads(git(repo,'show','origin/agent-data:'+events))['parent_snapshot_id'],'example')
+            with self.assertRaises(ValueError):
+                pub.verify_remote(repo,{'agent/v1/history/2026-12-25.json',link},'2026-12-25')
             with self.assertRaises(ValueError):
                 pub.verify_remote(repo,{'agent/v1/history/2026-12-25.json'},'2026-12-25')
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh dated daily stock announcements and news
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Trade_db
+ExecStart=/root/.pyenv/versions/3.12.12/bin/python3 /root/Trade_db/scripts/refresh_daily_catalyst.py --search
+Nice=10
+TimeoutStartSec=540
+MemoryMax=180M
+NoNewPrivileges=yes
+UMask=0077
+Environment=OPENBLAS_NUM_THREADS=1

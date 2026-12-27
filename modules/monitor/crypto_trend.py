@@ -182,6 +182,8 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
         health = {r['component']: dict(json.loads(r['payload']), updated=r['updated'],
                                       stale=not fresh(r['updated'], now, 900))
                   for r in db.execute('SELECT * FROM health')}
+        # Expose coverage totals, not per-address monitoring diagnostics.
+        health.get('tg_quotes', {}).pop('missing', None)
         state = read_json(os.path.join(ALPHA_ROOT, 'data/bn_monitor_v2_state.json')) if market != 'onchain' else {}
         push_data = read_json(os.path.join(ALPHA_ROOT, 'data/dex_stat/dex_push_records.json')) if market == 'onchain' else {}
         # Existing DEX records are displayed only when an exact chain/address match exists.

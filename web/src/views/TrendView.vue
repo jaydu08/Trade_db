@@ -342,7 +342,8 @@ function normalizeTrendItems(mkt: string, items: any[], mode: TrendMode): TrendI
     amount: item.amount ?? 0,
     turnover_rate: item.turnover_rate ?? 0,
     score: item.trend_score ?? 0,
-    catalyst_tags: item.catalyst_tags || '',
+    catalyst_tags: String(item.catalyst_tags || '').split(/[|·]/).map(x=>x.trim())
+      .filter(x=>x && !/^(DailyRank|LLM不可用|搜索无结果|暂无新闻催化|一字涨停|涨停板|温和上涨)/i.test(x)).join(' · '),
     days_on_list: item.days_on_list ?? 0,
     market_cap: item.market_cap ?? 0,
     inst_factor: item.inst_factor ?? 0,

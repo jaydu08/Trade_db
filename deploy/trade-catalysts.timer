@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh stock event links after daily shortlist exports
+
+[Timer]
+OnCalendar=Tue..Sat *-*-* 07:08,38:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 17:42:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 18:15:00 Asia/Shanghai
+AccuracySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

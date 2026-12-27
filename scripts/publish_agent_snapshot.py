@@ -18,7 +18,7 @@ from generate_agent_period_snapshot import generate as generate_period
 from agent_market_scan import scan as scan_agent_market
 from agent_research_focus import write_focus
 from agent_market_extensions import write_extensions
-from agent_equity_context import linked_paths, validate_link, relative_path, FOLDERS, PERIODS
+from agent_equity_context import linked_paths, event_path, validate_link, relative_path, FOLDERS, PERIODS
 from collect_agent_market_context import collect as collect_market_context
 from collect_agent_commodities import collect as collect_commodities
 
@@ -83,6 +83,10 @@ def verify_remote(repo, paths, archive_date):
             if detail not in remote:
                 raise ValueError('missing linked equity context in publication')
             validate_link(snapshot, days, remote[detail])
+            try:
+                event_path(snapshot, days, json.loads(remote[detail]), remote.__getitem__)
+            except KeyError as exc:
+                raise ValueError('missing or malformed linked event archive') from exc
     return verified
 
 

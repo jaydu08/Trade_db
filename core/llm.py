@@ -10,7 +10,7 @@ from pathlib import Path
 
 from openai import OpenAI
 from pydantic import BaseModel
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 # 加载 .env 文件
 env_path = Path(__file__).parent.parent / ".env"
@@ -18,6 +18,24 @@ if env_path.exists():
     load_dotenv(env_path)
 
 logger = logging.getLogger(__name__)
+
+_DEEPSEEK_ENV = Path("/etc/trend-ai/deepseek.env")
+_FLASH_BASE = "https://api.deepseek.com"
+_FLASH_MODEL = "deepseek-flash"
+
+
+def _deepseek_key() -> Optional[str]:
+    """仅未配置时返回 None。空配置或读取失败时停用模型，避免误用旧账户。"""
+    try:
+        with _DEEPSEEK_ENV.open(encoding="utf-8") as stream:
+            value = dotenv_values(stream=stream, interpolate=False).get("DEEPSEEK_API_KEY")
+            return (value or "").strip()
+    except FileNotFoundError:
+        value = os.getenv("DEEPSEEK_API_KEY")
+        return value.strip() if value is not None else None
+    except (OSError, UnicodeError):
+        logger.error("Cannot read DeepSeek configuration, LLM disabled.")
+        return ""
 
 
 class LLMClient:
@@ -43,16 +61,30 @@ class LLMClient:
             model: 模型名称（默认从环境变量读取）
             temperature: 温度参数
         """
-        self.api_key = api_key or os.getenv("OPENAI_API_KEY")
-        self.base_url = base_url or os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
-        self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        flash_key = _deepseek_key()
+        self.flash_only = flash_key is not None or os.getenv("DEEPSEEK_FLASH_ONLY") == "1"
+        if self.flash_only:
+            self.api_key = flash_key
+            self.base_url = _FLASH_BASE
+            self.model = _FLASH_MODEL
+        else:
+            self.api_key = api_key or os.getenv("OPENAI_API_KEY")
+            self.base_url = base_url or os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+            self.model = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
         self.temperature = temperature
 
         if not self.api_key:
-            logger.warning("OPENAI_API_KEY not set. LLM features will not work.")
+            logger.warning("LLM disabled: no usable API key.")
             self.client = None
         else:
             import httpx
+            options = {}
+            if self.flash_only:
+                options = dict(
+                    max_retries=0,
+                    http_client=httpx.Client(trust_env=False, follow_redirects=False),
+                    organization="", project="",
+                )
             self.client = OpenAI(
                 api_key=self.api_key,
                 base_url=self.base_url,
@@ -61,8 +93,9 @@ class LLMClient:
                     'User-Agent': 'OpenAI-Python/1.0',
                     'Accept': 'application/json',
                 },
+                **options,
             )
-            logger.info(f"LLM client initialized: {self.base_url} / {self.model}")
+            logger.info("LLM client initialized: %s", self.model)
 
     def is_available(self) -> bool:
         """检查 LLM 是否可用"""
@@ -88,14 +121,19 @@ class LLMClient:
             模型回复内容
         """
         if not self.is_available():
-            raise RuntimeError("LLM client not available. Please set OPENAI_API_KEY.")
+            raise RuntimeError("LLM client not available.")
 
         kwargs = {
             "model": self.model,
             "messages": messages,
-            "temperature": temperature or self.temperature,
+            "temperature": self.temperature if temperature is None else temperature,
             "stream": False,  # 强制非流式响应
         }
+
+        if self.flash_only:
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+            kwargs["model"] = _FLASH_MODEL
+            max_tokens = min(max_tokens or 2048, 4096)
 
         if max_tokens:
             kwargs["max_tokens"] = max_tokens
@@ -105,6 +143,8 @@ class LLMClient:
 
         try:
             response = self.client.chat.completions.create(**kwargs)
+            if self.flash_only and response.choices[0].finish_reason == "length":
+                raise ValueError("Flash output truncated")
             content = response.choices[0].message.content
             if content is None:
                 # 某些上游/网关异常场景会返回空 content，统一回落为 ""
@@ -112,6 +152,9 @@ class LLMClient:
                 return ""
             return str(content)
         except Exception as e:
+            if self.flash_only:
+                # SDK 的报错可能包含上游原文，调用方会写日志或直接回复用户。
+                raise RuntimeError(f"DeepSeek Flash request failed ({type(e).__name__}).") from None
             logger.error(f"LLM chat failed: {e}")
             raise
 
@@ -132,32 +175,28 @@ class LLMClient:
         Returns:
             解析后的 Pydantic 模型实例
         """
-        if not self.is_available():
-            raise RuntimeError("LLM client not available. Please set OPENAI_API_KEY.")
+        # 添加 JSON Schema 提示
+        schema = response_model.model_json_schema()
+        system_msg = {
+            "role": "system",
+            "content": f"You must respond with valid JSON matching this schema:\n{schema}"
+        }
+
+        response = self.chat(
+            messages=[system_msg] + messages,
+            temperature=temperature,
+            response_format={"type": "json_object"},
+        )
 
         try:
-            # 添加 JSON Schema 提示
-            schema = response_model.model_json_schema()
-            system_msg = {
-                "role": "system",
-                "content": f"You must respond with valid JSON matching this schema:\n{schema}"
-            }
-
-            # 插入到消息列表开头
-            enhanced_messages = [system_msg] + messages
-
-            response = self.chat(
-                messages=enhanced_messages,
-                temperature=temperature,
-                response_format={"type": "json_object"},
-            )
-
             # 解析为 Pydantic 模型
             import json
             data = json.loads(response)
             return response_model(**data)
 
         except Exception as e:
+            if self.flash_only:
+                raise RuntimeError("Invalid DeepSeek Flash structured response.") from None
             logger.error(f"Structured output failed: {e}")
             raise
 

@@ -26,7 +26,21 @@ const dataReady = computed(() => !error.value && payload.value.market === market
 const marketStatus = computed(() => payload.value.health?.[market.value])
 const focusEnabled = computed(() => market.value !== 'onchain' && assetGroup.value === 'crypto' && focused.value)
 const statusNames: Record<string, string> = {
-  spot: '币安现货', futures: '币安合约', onchain: '链上报价', security: '合约核验', profiles: '项目资料', worker: '行情采集',
+  spot: '币安现货', futures: '币安合约', onchain: '链上报价', tg_quotes: 'TG 监控', discovery: '热门池发现', security: '合约核验', profiles: '项目资料', worker: '行情采集',
+}
+function sourceState(name: string, h: any) {
+  if (h.stale) return '数据过期'
+  if (h.status === 'error') return '采集失败'
+  if (name === 'discovery' && h.pages) {
+    const gaps = Object.entries(h.failed_pages || {}).map(([chain, page]) => chain + ' 第' + page + '页起缺失')
+    return gaps.join(' · ') || Object.values(h.pages).reduce<number>((sum, n) => sum + Number(n), 0) + ' 页已采集'
+  }
+  if (name === 'tg_quotes' && h.fresh != null) return `有效 ${h.fresh}/${h.total}`
+  if (name === 'onchain' && h.quoted != null)
+    return `有效 ${h.quoted}/${h.count} · 暂无有效池或报价 ${h.unavailable} · 采集异常 ${h.errors}` + (h.providers?.gecko_http_429 ? ' · 备用源限流' : '')
+  if (name === 'security' && h.technical_errors != null)
+    return `本轮 ${h.checked} · 接口缺项 ${h.provider_errors} · 执行失败 ${h.technical_errors}`
+  return ({ ok: '正常', degraded: '部分可用', idle: '暂无到期任务' } as Record<string,string>)[h.status] || h.status
 }
 const risks: Record<string, string> = { pass: '筛查通过', review: '需复核', unknown: '待核验', blocked: '已拦截', all: '全部', needs_review: '需核查' }
 const sortLabels: Record<SortKey, string> = { period_change: '周期涨幅', price: '现价', volume_24h: '24h成交额', relative_change_percent: '相对强度', hourly_volume_ratio: '近1h放量', depth_impact_percent: '$5k盘口冲击', oi_change_percent: 'OI数量变化', oi_notional: 'OI金额', funding_rate_percent: '费率', liquidity: '流动性', market_cap: '市值', fdv: 'FDV', age_hours: '交易池年龄', updated: '行情更新时间' }
@@ -178,7 +192,7 @@ function url(r: any): string {
       </template>
       <p v-else>聚焦主线要求同期跑赢 BTC / ETH 等权涨幅，12 小时榜另要求上个完整小时的成交额达到此前最多 14 天的小时中位数。盘口冲击有数据时须 ≤ 0.5%，合约持仓量有可比数据时须增长。缺失指标显示为 —，不代表已达标。股票、ETF 和其他传统资产不使用这些条件。</p>
       <p>历史不足 {{ payload.coverage?.incomplete ?? 0 }} 个 · 过期 {{ payload.coverage?.stale ?? 0 }} 个 · 价格无效 {{ payload.coverage?.invalid_price ?? 0 }} 个</p>
-      <div class="status-row"><span v-for="(h, name) in payload.health" :key="name" :class="{ bad: h.stale || h.status !== 'ok' }">{{ statusNames[name] || name }} · {{ h.stale ? '数据过期' : h.status }} · {{ timeText(h.updated) }}</span></div>
+      <div class="status-row"><span v-for="(h, name) in payload.health" :key="name" :class="{ bad: h.stale || h.status !== 'ok' }">{{ statusNames[name] || name }} · {{ sourceState(String(name), h) }} · {{ timeText(h.updated) }}</span></div>
     </details>
     <p v-if="dataReady && market === 'onchain' && !payload.project_mapping_ready" class="caution">跨链映射暂不可用，当前按合约分别展示。</p>
       <div class="table-scroll"><table><thead><tr><th>#</th><th>标的 / 身份</th><th v-if="market === 'onchain'">项目 / 叙事</th><th><button class="sort-header" @click="sortHeader('price')">现价{{ sortIcon('price') }}</button></th><th><button class="sort-header" @click="sortHeader('period_change')">{{ labels[period] }}涨幅{{ sortIcon('period_change') }}</button></th><th><button class="sort-header" @click="sortHeader('volume_24h')">24h成交额{{ sortIcon('volume_24h') }}</button></th><template v-if="market !== 'onchain'"><th><button class="sort-header" @click="sortHeader('relative_change_percent')">相对强度{{ sortIcon('relative_change_percent') }}</button></th><th><button class="sort-header" @click="sortHeader('hourly_volume_ratio')">近1h放量{{ sortIcon('hourly_volume_ratio') }}</button></th><th><button class="sort-header" @click="sortHeader('depth_impact_percent')">$5k盘口冲击{{ sortIcon('depth_impact_percent') }}</button></th></template><template v-if="market === 'futures'"><th><button class="sort-header" @click="sortHeader('oi_change_percent')">OI数量变化{{ sortIcon('oi_change_percent') }}</button></th><th><button class="sort-header" @click="sortHeader('oi_notional')">OI金额{{ sortIcon('oi_notional') }}</button></th><th><button class="sort-header" @click="sortHeader('funding_rate_percent')">费率{{ sortIcon('funding_rate_percent') }}</button></th></template><template v-if="market === 'onchain'"><th><button class="sort-header" @click="sortHeader('liquidity')">流动性{{ sortIcon('liquidity') }}</button></th><th><button class="sort-header" @click="sortHeader('market_cap')">市值{{ sortIcon('market_cap') }}</button> / <button class="sort-header" @click="sortHeader('fdv')">FDV{{ sortIcon('fdv') }}</button></th><th><button class="sort-header" @click="sortHeader('age_hours')">交易池年龄{{ sortIcon('age_hours') }}</button></th><th>合约筛查</th></template><th><template v-if="market !== 'onchain'">告警 / </template><button class="sort-header" @click="sortHeader('updated')">更新时间{{ sortIcon('updated') }}</button></th></tr></thead>
