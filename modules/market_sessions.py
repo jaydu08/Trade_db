@@ -66,7 +66,19 @@ def verified_us_quote(quote, now, expected=None):
 
 
 # SEHK CT/075/25. Do not project exceptions onto unverified future dates.
-HK_HALF_DAYS = frozenset({date(2026, 2, 16), date(2026, 12, 24), date(2026, 12, 31)})
+HK_HALF_DAYS = frozenset({date(2026, 2, 16), date(2026, 12, 24), date(2026, 12, 31),
+                          date(2027, 2, 5), date(2027, 12, 24), date(2027, 12, 31)})
+
+
+def archive_trading_day(market, archive):
+    """A US regular close is written the following Beijing morning. No holiday rewind."""
+    from scripts.agent_market_calendar import closed_reason
+    if market == 'US':
+        session = archive - timedelta(days=1)
+        return session if us_is_session(session) else None
+    if market in ('CN','HK') and closed_reason(market, archive):
+        return None
+    return archive
 
 
 def hk_half_day_confirmed(symbol, day, observed, checked, price):
@@ -83,3 +95,9 @@ def hk_half_day_confirmed(symbol, day, observed, checked, price):
         return close is not None and close > 0 and math.isclose(float(price), close, rel_tol=1e-9)
     except Exception:
         return False
+
+
+def us_ticker(raw):
+    # Only the verified feed prefix is venue metadata. Preserve BRK.B etc.
+    sym = str(raw or '').strip().upper()
+    return sym[4:] if sym.startswith(('105.', '106.', '107.')) else sym

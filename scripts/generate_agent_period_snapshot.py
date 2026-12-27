@@ -452,14 +452,18 @@ def macro_period(root, days, now):
             continue
         status, stale, reason, expected = macro_freshness(
             item.get('id'), item.get('asof'), payload.get('macro_checked_at'), now)
+        window = (item.get('yield_windows') or {}).get(str(days)) or {}
+        bp = number(window.get('change_bp')) if not stale and window.get('end_date') == item.get('asof') else None
         rates.append({'symbol': item.get('id'), 'name': item.get('name'),
+                      'period_change_bp': bp, 'baseline_date': window.get('baseline_date') if bp is not None else None,
+                      'baseline_value': window.get('baseline_value') if bp is not None else None,
                       'value': number(item.get('value')), 'unit': item.get('unit'),
                       'period_return_pct': None, 'data_asof': item.get('asof'),
-                      'source_checked_at': epoch_iso(payload.get('macro_checked_at')),
+                      'source_checked_at': item.get('source_checked_at') or epoch_iso(payload.get('macro_checked_at')),
                       'expected_observation_date': expected, 'source': item.get('source'),
-                      'quality': 'stale' if stale else 'partial', 'stale': stale,
+                      'quality': 'stale' if stale else 'ok' if bp is not None else 'partial', 'stale': stale,
                       'stale_reason': reason if stale else None,
-                      'missing_reason': 'no 7/30-day historical series in current macro cache'})
+                      'missing_reason': None if bp is not None else reason or 'no verified same-window change'})
     return list(_rank(result, 8)), rates
 
 

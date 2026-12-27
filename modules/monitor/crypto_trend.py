@@ -1,5 +1,7 @@
 """Read-only Trend views over alpha_news public market/security evidence."""
 import json
+import math
+from urllib.parse import urlsplit
 import os
 import re
 import sqlite3
@@ -25,31 +27,73 @@ _PLATFORMS = {'ethereum': 'ethereum', 'bsc': 'binance-smart-chain',
               'base': 'base', 'solana': 'solana'}
 
 
+def _refresh_identities():
+    try:
+        response = requests.get('https://api.coingecko.com/api/v3/coins/list',
+                                params={'include_platform': 'true'}, timeout=10)
+        response.raise_for_status()
+        mapping = {}
+        for coin in response.json():
+            coin_id = coin.get('id')
+            for chain, platform in _PLATFORMS.items():
+                address = (coin.get('platforms') or {}).get(platform)
+                if coin_id and address:
+                    key = chain + ':' + (address.lower() if address.startswith('0x') else address)
+                    # Conflicting identities must never merge unrelated contracts.
+                    mapping[key] = coin_id if mapping.get(key, coin_id) == coin_id else ''
+        if not mapping:
+            raise ValueError('Empty project directory')
+        now = time.time()
+        _identity_cache.update(until=now + 12 * 3600, valid_to=now + 86400, addresses=mapping)
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        _identity_cache['until'] = time.time() + 900
+    finally:
+        _identity_lock.release()
+
+
 def project_identities(now=None):
-    """CoinGecko's exact platform/address mapping; never infer identity from ticker."""
+    """Never wait on a remote directory during an API request."""
     now = now or time.time()
-    if _identity_cache['until'] > now:
-        return _identity_cache['addresses']
-    with _identity_lock:
-        if _identity_cache['until'] > now:
-            return _identity_cache['addresses']
-        try:
-            response = requests.get('https://api.coingecko.com/api/v3/coins/list',
-                                    params={'include_platform': 'true'}, timeout=10)
-            response.raise_for_status()
-            mapping = {}
-            for coin in response.json():
-                coin_id = coin.get('id')
-                for chain, platform in _PLATFORMS.items():
-                    address = (coin.get('platforms') or {}).get(platform)
-                    if coin_id and address:
-                        key = chain + ':' + (address.lower() if address.startswith('0x') else address)
-                        mapping[key] = coin_id
-            _identity_cache.update(until=now + 12 * 3600, addresses=mapping)
-        except (requests.RequestException, ValueError, TypeError):
-            # Keep a prior verified map; failed refresh must not create ticker-based merges.
-            _identity_cache['until'] = now + 900
-        return _identity_cache['addresses']
+    if now >= _identity_cache['until'] and _identity_lock.acquire(blocking=False):
+        if now >= _identity_cache['until']:
+            threading.Thread(target=_refresh_identities, daemon=True, name='crypto-identities').start()
+        else:
+            _identity_lock.release()
+    return _identity_cache['addresses'] if now < _identity_cache.get('valid_to', 0) else {}
+
+
+def fresh(ts, now, ttl):
+    return isinstance(ts, (int, float)) and 0 <= now - ts <= ttl
+
+
+def safe_link(value):
+    try:
+        url = urlsplit(value) if isinstance(value, str) else None
+        return value if url and url.scheme in ('http', 'https') and url.hostname and not url.username else None
+    except ValueError:
+        return None
+
+
+def attach_oi(item, now, seconds):
+    """Use dated quantities, not estimated USD notional. Binance samples every 2h."""
+    rows = item.pop('oi_history', []) or []
+    item['oi_change_percent'] = None
+    if item.get('market') != 'futures':
+        return
+    points = {r['ts']: r.get('quantity') for r in rows
+              if isinstance(r.get('ts'), (float,int)) and math.isfinite(r['ts'])}
+    end = max(points, default=None)
+    item['oi_asof'] = end
+    # Allow 2h sampling, 30min refresh and up to one 15min collection interval.
+    if not fresh(end, now, 9900):
+        item.update(oi_quantity=None, oi_notional=None, oi_status='stale' if points else 'missing')
+        return
+    base = end - seconds
+    x, y = points.get(base), points.get(end)
+    if not all(isinstance(v, (float,int)) and math.isfinite(v) and v > 0 for v in (x,y)):
+        item['oi_status'] = 'incomplete'
+        return
+    item.update(oi_change_percent=(y / x - 1) * 100, oi_baseline_at=base, oi_status='ok')
 
 
 def read_json(path):
@@ -63,8 +107,8 @@ def read_json(path):
 def period_return(db, item, seconds):
     target = item['updated'] - seconds
     source = 'dex:' + item.get('pair', '') if item['market'] == 'onchain' else 'binance'
-    row = db.execute('SELECT ts,price FROM bars WHERE id=? AND source=? AND ts<=? ORDER BY ts DESC LIMIT 1',
-                     (item['id'], source, target)).fetchone()
+    row = db.execute('SELECT ts,price FROM bars WHERE id=? AND source=? AND ts BETWEEN ? AND ? ORDER BY ts DESC LIMIT 1',
+                     (item['id'], source, target - 3700, target)).fetchone()
     if row and 0 <= target - row['ts'] <= 3700 and row['price'] > 0 and item.get('price'):
         return (item['price'] / row['price'] - 1) * 100, row['ts'], 'hourly_or_sampled_history'
     if item['market'] == 'onchain' and seconds == 86400 and item.get('provider_change_24h') is not None:
@@ -77,19 +121,21 @@ def onchain_hourly_return(db, item, seconds, now):
     asof = int(now // 3600) * 3600 - 3600
     source = 'dex:' + item.get('pair', '')
     def bar_at(target):
-        row = db.execute('SELECT ts,price FROM bars WHERE id=? AND source=? AND ts<=? '
-                         'ORDER BY ts DESC LIMIT 1', (item['id'], source, target)).fetchone()
+        row = db.execute('SELECT ts,price FROM bars WHERE id=? AND source=? AND ts BETWEEN ? AND ? '
+                         'ORDER BY ts DESC LIMIT 1', (item['id'], source, target - 3600, target)).fetchone()
         return row if row and 0 <= target - row['ts'] <= 3600 and row['price'] > 0 else None
     current, baseline = bar_at(asof), bar_at(asof - seconds)
     if current and baseline:
-        return (current['price'] / baseline['price'] - 1) * 100, baseline['ts'], 'fixed_hour_history', asof
+        return (current['price'] / baseline['price'] - 1) * 100, baseline['ts'], 'fixed_hour_history', current['ts']
     return None, None, 'insufficient_fixed_hour_history', asof
 
 
 def effective_security(payload, pair, now):
     result = dict(payload) if payload else {'status': 'unknown', 'label': '待核验', 'reasons': ['尚未完成检测']}
+    expiry = result.get('expires_at')
     if result.get('status') == 'pass' and (
-        result.get('expires_at', 0) < now or result.get('pair') != pair
+        not isinstance(expiry, (int, float)) or not math.isfinite(expiry) or expiry <= now
+        or not pair or result.get('pair') != pair
     ):
         result.update(status='unknown', label='检测已过期/定价池变化', allow_push=False,
                       reasons=['需重新检测；旧结果不能作为当前通过依据'])
@@ -127,14 +173,17 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
     if not os.path.exists(DB_PATH):
         return {'items': [], 'available_chains': [], 'health': {},
                 'warning': '采集器正在初始化', 'asof': now, 'counts': {}}
+    identities = project_identities(now) if market == 'onchain' else {}
     db = sqlite3.connect('file:' + DB_PATH + '?mode=ro', uri=True, timeout=5)
     db.row_factory = sqlite3.Row
     try:
+        # Keep all local reads on one SQLite snapshot during a worker commit.
+        db.execute('BEGIN')
         health = {r['component']: dict(json.loads(r['payload']), updated=r['updated'],
-                                      stale=now - r['updated'] > 900)
+                                      stale=not fresh(r['updated'], now, 900))
                   for r in db.execute('SELECT * FROM health')}
-        state = read_json(os.path.join(ALPHA_ROOT, 'data/bn_monitor_v2_state.json'))
-        push_data = read_json(os.path.join(ALPHA_ROOT, 'data/dex_stat/dex_push_records.json'))
+        state = read_json(os.path.join(ALPHA_ROOT, 'data/bn_monitor_v2_state.json')) if market != 'onchain' else {}
+        push_data = read_json(os.path.join(ALPHA_ROOT, 'data/dex_stat/dex_push_records.json')) if market == 'onchain' else {}
         # Existing DEX records are displayed only when an exact chain/address match exists.
         pushes = {}
         def visit(value):
@@ -152,13 +201,21 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
                         if isinstance(v, (dict, list)):
                             visit(v)
         visit(push_data)
-        rows = list(db.execute('SELECT a.payload,s.payload AS security FROM assets a LEFT JOIN security s ON a.id=s.id WHERE a.market=?', (market,)))
-        selected = health.get(market, {}).get('selected_symbols') if market != 'onchain' else None
-        if isinstance(selected, list):
-            selected = set(selected)
-            rows = [row for row in rows if json.loads(row['payload']).get('symbol') in selected]
-        all_items = [json.loads(row['payload']) for row in rows]
-        identities = project_identities(now) if market == 'onchain' else {}
+        selected = health.get(market, {}).get('selected_symbols')
+        if market == 'onchain':
+            source_rows = db.execute('SELECT a.payload,s.payload AS security FROM assets a LEFT JOIN security s ON a.id=s.id WHERE a.market=?', (market,))
+        elif isinstance(selected, list):
+            # Match the collector's exact market:symbol ID, not just a ticker.
+            ids = [market + ':' + symbol for symbol in selected]
+            placeholders = ','.join('?' for _ in ids)
+            source_rows = db.execute(f'SELECT payload,NULL AS security FROM assets WHERE market=? AND id IN ({placeholders})', [market,*ids])
+        else:
+            source_rows = db.execute('SELECT payload,NULL AS security FROM assets WHERE market=?', (market,))
+        rows, all_items = [], []
+        for row in source_rows:
+            item = json.loads(row['payload'])
+            rows.append(row['security'])
+            all_items.append(item)
         if market == 'onchain':
             for item in all_items:
                 item['project_id'] = identities.get(item['id'], '')
@@ -168,7 +225,7 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
             changes = []
             for symbol in ('BTCUSDT', 'ETHUSDT'):
                 base = next((item for item in all_items if item['symbol'] == symbol), None)
-                if base and now - base['updated'] <= 900:
+                if base and fresh(base['updated'], now, 900):
                     change = period_return(db, base, PERIODS[period])[0]
                     if change is not None:
                         changes.append(change)
@@ -181,10 +238,11 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
         counts = Counter()
         quality_counts = Counter()
         items = []
+        coverage = Counter()
         for row, item in zip(rows, all_items):
             if market != 'onchain' and asset_group != 'all' and item.get('asset_group', 'crypto') != asset_group:
                 continue
-            security = effective_security(json.loads(row['security']) if row['security'] else None,
+            security = effective_security(json.loads(row) if row else None,
                                           item.get('pair', ''), now)
             if market == 'onchain':
                 global_inventory_counts[security['status']] += 1
@@ -192,6 +250,12 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
                     continue
                 inventory_counts[security['status']] += 1
             if query and query.casefold() not in ' '.join(str(item.get(k, '')) for k in ('symbol', 'name', 'address', 'narrative')).casefold():
+                continue
+            if not fresh(item.get('updated'), now, 900):
+                coverage['stale'] += 1
+                continue
+            if not item.get('price') or item['price'] <= 0 or not math.isfinite(item['price']):
+                coverage['invalid_price'] += 1
                 continue
             item['security'] = security if market == 'onchain' else None
             if market == 'onchain' and english_dominant(item.get('narrative')):
@@ -213,24 +277,27 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
                         stale=now - item['updated'] > 900, oi_change_percent=None,
                         relative_change_percent=(value - benchmark if value is not None and benchmark is not None and item.get('asset_group', 'crypto') == 'crypto' else None))
             if market == 'onchain':
+                for key in ('website', 'twitter'):
+                    item[key] = safe_link(item.get(key))
                 item['age_hours'] = trading_pool_age_hours(item.get('pair_created_at'), now)
             if market != 'onchain':
-                if now - item.get('depth_updated', 0) > 3600:
+                if not fresh(item.get('depth_updated'), now, 3600):
                     item['depth_impact_percent'] = None
-                if now - item.get('volume_ratio_updated', 0) > 7200:
+                if not fresh(item.get('volume_ratio_updated'), now, 7200):
                     item['hourly_volume_ratio'] = None
-            oi_rows = item.pop('oi_history', [])
-            if oi_rows:
-                end = oi_rows[-1]
-                target = end['ts'] - PERIODS[period]
-                bases = [r for r in oi_rows if r['ts'] <= target and target - r['ts'] <= 7300]
-                if bases and bases[-1].get('quantity') and end.get('quantity') is not None:
-                    item['oi_change_percent'] = (end['quantity'] / bases[-1]['quantity'] - 1) * 100
-                item['oi_asof'] = end['ts']
-            item['history_available'] = value is not None
-            if market == 'onchain' and not item['stale'] and value is not None:
+            if value is None or not math.isfinite(value):
+                coverage['incomplete'] += 1
+                continue
+            coverage['calculated'] += 1
+            if market == 'onchain':
                 history_counts[security['status']] += 1
-            if market == 'onchain' and not item['stale'] and value is not None and value > 0:
+            if value <= 0:
+                coverage['non_rising'] += 1
+                continue
+            item['history_available'] = True
+            if market == 'futures':
+                attach_oi(item, now, PERIODS[period])
+            if market == 'onchain':
                 counts[security['status']] += 1
                 if (item.get('liquidity') or 0) >= ONCHAIN_MIN_LIQUIDITY and (item.get('volume_24h') or 0) >= ONCHAIN_MIN_VOLUME_24H:
                     quality_counts[security['status']] += 1
@@ -246,7 +313,7 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
             ):
                 continue
             if market == 'onchain':
-                if item['stale'] or value is None or not ONCHAIN_MIN_RISE[period] <= value <= ONCHAIN_MAX_RISE:
+                if not ONCHAIN_MIN_RISE[period] <= value <= ONCHAIN_MAX_RISE:
                     continue
             items.append(item)
         if market == 'onchain':
@@ -258,7 +325,7 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
                 grouped.setdefault(group_key, []).append(item)
             merged = []
             for members in grouped.values():
-                primary = max(members, key=lambda x: (x.get('liquidity') or 0, x.get('volume_24h') or 0))
+                primary = max(members, key=lambda x: (x.get('liquidity') or 0, x.get('volume_24h') or 0, x['id']))
                 primary['linked_contracts'] = [
                     {'chain': m['chain'], 'address': m['address'], 'status': m['security']['status'],
                      'period_change': m['period_change'], 'liquidity': m.get('liquidity'),
@@ -270,22 +337,19 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
             # historical security inventory. Calculate all statuses even under a risk tab.
             items.sort(key=lambda x: (x.get(sort_by) is None,
                                       -(x.get(sort_by) or 0) if sort_dir == 'desc' else x.get(sort_by) or 0,
-                                      -x['period_change']))
+                                      -x['period_change'], x['id']))
             matching_count = len(items)
             items = items[:ONCHAIN_DISPLAY_LIMIT]
         else:
-            items.sort(key=lambda x: (not x['stale'] and x['period_change'] is not None,
-                                       x['period_change'] if x['period_change'] is not None else float('-inf')), reverse=True)
+            items.sort(key=lambda item: (-item['period_change'], item['id']))
             matching_count = len(items)
-        rank = 0
-        for item in items:
-            if item['history_available'] and not item['stale']:
-                rank += 1
-                item['rank'] = rank
-            else:
-                item['rank'] = None
+        for rank, item in enumerate(items, 1):
+            item['rank'] = rank
         return {'market': market, 'period': period, 'asset_group': asset_group, 'items': items, 'health': health,
                 'available_chains': available_chains,
+                'coverage': dict(coverage),
+                'project_mapping_ready': bool(identities) if market == 'onchain' else None,
+                'benchmark_change': benchmark,
                 'asof': now, 'counts': dict(counts), 'history_counts': dict(history_counts),
                 'quality_counts': dict(quality_counts),
                 'quality_thresholds': {'liquidity': ONCHAIN_MIN_LIQUIDITY, 'volume_24h': ONCHAIN_MIN_VOLUME_24H},
@@ -295,7 +359,7 @@ def get_crypto_trend(market='spot', period='12h', risk='pass', query='', pushed_
                 'max_rise_pct': ONCHAIN_MAX_RISE if market == 'onchain' else None,
                 'risk': risk, 'chain': chain,
                 'universe_count': len(rows),
-                'ranked_count': rank, 'warning': '链上仅覆盖已发现标的；通过筛查不等于官方认证或保证可卖出。'
+                'ranked_count': len(items), 'warning': '链上仅覆盖已发现标的；通过筛查不等于官方认证或保证可卖出。'
                 if market == 'onchain' else '加密与股票/ETF各自按24h成交额选前150，商品/汇率另列。bStock现货与股票永续是不同产品；现货标记依据币安完整交易目录，不受本榜前150限制。历史基准为小时级；BTC/ETH相对强度仅用于加密筛选。'}
     finally:
         db.close()

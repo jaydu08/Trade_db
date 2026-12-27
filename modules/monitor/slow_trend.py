@@ -16,28 +16,21 @@ from zoneinfo import ZoneInfo
 import requests
 
 from modules.ingestion.tencent_quote import fetch_quotes, quote_code
+from modules.market_sessions import us_ticker
 from modules.market_sessions import us_last_completed, us_is_session, us_close_at, HK_HALF_DAYS
 from scripts.agent_market_calendar import closed_reason
 
 BJT = ZoneInfo("Asia/Shanghai")
 TIERS = {"CN": (3000,800,200,100), "HK": (3000,800,200,100), "US": (2000,500,100,30)}
+VERSION = "slow-4"
 FLOORS = ((4,10),(7,15),(10,20),(12,25))
 
 
-# HKEX SEHK CT/077/2026 and SSE 20261224_10842072.
-HOLIDAY_2027 = {
-    'HK': set('01-01 02-08 02-09 03-26 03-29 04-05 05-13 06-09 07-01 09-16 10-01 10-08 12-27'.split()),
-    'CN': set('01-01 02-05 02-08 02-09 02-10 02-11 02-12 04-05 05-03 05-04 05-05 06-09 09-15 10-01 10-04 10-05 10-06 10-07'.split()),
-}
-HALF = HK_HALF_DAYS | {date(2027,2,5),date(2027,12,24),date(2027,12,31)}
+HALF = HK_HALF_DAYS
 
 
 def trading(m,d):
-    if m=='US':
-        return us_is_session(d)
-    if d.year==2027:
-        return d.weekday()<5 and d.strftime('%m-%d') not in HOLIDAY_2027[m]
-    return not closed_reason(m,d)
+    return us_is_session(d) if m=='US' else not closed_reason(m,d)
 
 
 def endpoint(m, now):
@@ -63,7 +56,7 @@ def sessions(m, end, n):
 
 
 def canonical(s, m):
-    return re.sub(r'^(105|106|107)\.', '', s).upper() if m == 'US' else s
+    return us_ticker(s) if m == 'US' else s.zfill(5) if m=='HK' and s.isdigit() else s
 
 
 def universe(root, m, end):
@@ -90,6 +83,11 @@ def universe(root, m, end):
 
 
 def equity(s, name, m):
+    from modules.monitor.global_etf_universe import ASSET_META
+    if m == 'HK' and s.isdigit():
+        s = s.zfill(5)
+    if (s if m=='US' else m+'.'+s) in ASSET_META or (m=='HK' and s in {'03067','03010','03188'}):
+        return False
     if m == 'HK' and (not re.fullmatch(r'\d{5}',s) or 7000 <= int(s) < 8000 or s == '09747'):
         return False
     if m == 'CN' and not re.fullmatch(r'[03689]\d{5}',s):
@@ -152,16 +150,21 @@ def gather(root,m,end,previous=None):
     symbols, sectors = universe(root,m,end)
     pool = [s for s in symbols if equity(s,symbols[s],m)]
     quotes = fetch_quotes(pool,m)
+    same_day=sum((q.get('timestamp') or '')[:10]==str(end) and (q.get('price') or 0)>0 for q in quotes.values())
+    if same_day<max(30,len(pool)*.65):
+        raise ValueError('too few same-session quotes')
     eligible = []
     for s,q in quotes.items():
-        if (q['timestamp'][:10] == str(end) and (q.get('market_cap') or 0) >= TIERS[m][-1]*1e8
+        if ((q.get('timestamp') or '')[:10] == str(end) and (q.get('market_cap') or 0) >= TIERS[m][-1]*1e8
                 and (q.get('amount') or 0)>0 and (m!='HK' or q['price']>=5)
                 and equity(s,q.get('name') or '',m)):
             eligible.append(s)
     # Balance the most actively traded names with recent trend seeds.
     liquid = sorted(eligible,key=lambda s:(-quotes[s]['amount'],s))
     selected = list(dict.fromkeys(liquid[:220]+[s for s in pool if s in quotes and s in eligible]+liquid))[:360]
-    counts = Counter(pool=len(pool),quotes=len(quotes),qualified=len(eligible),sampled=len(selected))
+    counts = Counter(pool=len(pool),session_quotes=same_day,quotes=len(quotes),qualified=len(eligible),sampled=len(selected))
+    if previous and len(selected)<.65*previous['counts']['sampled']:
+        raise ValueError('qualified sample collapsed')
     counters = us_counters(selected) if m=="US" else {}
     days = sessions(m,end,60)
     prior={}
@@ -213,7 +216,9 @@ def features(data):
     result=[]
     for a in data['rows']:
         p,v=a['prices'],a['volume']
-        if len(p)!=60 or len(v)!=60 or any(not .55 < y/x < 1.8 for x,y in zip(p,p[1:])):
+        if (not equity(a['symbol'],a['name'],m) or a['cap'] < TIERS[m][-1] or len(p)!=60 or len(v)!=60 or not all(math.isfinite(x) and x>0 for x in p)
+                or not all(math.isfinite(x) and x>=0 for x in v)
+                or any(not .55 < y/x < 1.8 for x,y in zip(p,p[1:]))):
             continue
         r20,r60=[100*(p[-1]/p[i]-1) for i in indices]
         # Traded value proxy is only used for cross-sectional ranks; display actual turnover.
@@ -228,18 +233,23 @@ def features(data):
         steady=sum(p[i]>p[i-5] for i in range(24,60,5))/8
         dd=max(1-p[i]/max(p[20:i+1]) for i in range(20,60))
         risk=math.sqrt(sum(math.log(y/x)**2 for x,y in zip(p[-21:],p[-20:]))/20)
+        gains=[y/x-1 for x,y in zip(p[-21:],p[-20:])]
+        jumps=sum(g>=.08 for g in gains)
         i=next(i for i,floor in enumerate(TIERS[m]) if a['cap']>=floor)
         result.append(dict(symbol=a['symbol'],raw_symbol=a['symbol'],name=a['name'],sector=a['sector'],
+            sector_source=a.get('sector_source'),sector_asof=a.get('sector_asof'),
             price=p[-1],price_date=str(end),market_cap=round(a['cap'],2),amount=a['amount'],
             tier=i,return_20d=r20,return_60d=r60,return_pct=r60,baseline_dates=[str(days[j]) for j in indices],
             liquidity=liquidity,volume_ratio=ratio,ma_gap_pct=100*(ma20/ma60-1),
             high_gap_pct=100*(p[-1]/max(p)-1),above=p[-1]>=ma20,
-            persistence=.6*above+.4*steady,drawdown=dd,risk=risk))
+            persistence=.6*above+.4*steady,drawdown=dd,risk=risk,
+            jump_days=jumps,above_days=round(above*20),spark=p[-20:]))
     return result
 
 
-def shortlist(data):
-    rows=features(data)
+def shortlist(data, rows=None):
+    if rows is None:
+        rows=features(data)
     if len(rows)<30 or len(rows)<.65*data['counts']['sampled'] or data['counts']['quotes']<.7*data['counts']['pool']:
         raise ValueError('insufficient validated market coverage')
     keys=('return_20d','return_60d','liquidity','volume_ratio','drawdown','risk')
@@ -254,6 +264,7 @@ def shortlist(data):
             continue
         peers=[p for p in rows if r['sector'] and r['sector']==p['sector']]
         r['market_percentile']=round(strength*100,1)
+        r['peer_count']=len(peers)
         if len(peers)>=5:
             sector=sum(percentile([p[k] for p in peers],r[k]) for k in keys[:2])/2
             strength=.75*strength+.25*sector
@@ -262,6 +273,19 @@ def shortlist(data):
         stability=1-.6*ps['drawdown']-.4*ps['risk']
         r['liquidity_percentile']=round(100*ps['liquidity'],1)
         r['base_score']=30*strength+25*r['persistence']+20*liquid+15*stability
+        # Sort the same eligible universe by risk profile first. Preserve the
+        # previous normalized score as an auditable tie-break within each band.
+        flags=[]
+        if r['drawdown'] >= .25:
+            flags.append('深回撤')
+        if ps['risk']>=.90 and r['risk']>=.04:
+            flags.append('高波动')
+        if r['jump_days']>=3:
+            flags.append('集中急涨')
+        r.update(flags=flags, risk_percentile=round(100*ps['risk'],1),
+                 profile='swing' if flags else 'steady',
+                 components=dict(strength=round(30*strength,2), persistence=round(25*r['persistence'],2),
+                                 liquidity=round(20*liquid,2), stability=round(15*stability,2)))
         passed.append(r)
     return sorted(passed,key=lambda r:(-r['base_score'],r['symbol']))
 
@@ -290,8 +314,9 @@ def evidence(items,end):
     return None
 
 
-def rank(data, lookup):
-    candidates=shortlist(data)
+def rank(data, lookup, capture=None):
+    rows=features(data)
+    candidates=shortlist(data,rows)
     m=data['market']
     info={}
     # Size each enrichment request within the existing US provider limit.
@@ -323,23 +348,43 @@ def rank(data, lookup):
             r['catalyst_tags']+=' · 持仓数据 '+proof['asof']
         for k in ('return_20d','return_60d','return_pct','ma_gap_pct','high_gap_pct'):
             r[k]=round(r[k],2)
-    rows=sorted(candidates,key=lambda r:(-r['trend_score'],r['symbol']))[:10]
-    return dict(session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
-                counts=dict(data['counts'],eligible=len(candidates)),items=rows)
+    previous=sorted(candidates,key=lambda r:(-r['trend_score'],r['symbol']))
+    for n,row in enumerate(previous,1):
+        row['score_rank']=n
+    # The swing subset remains available as a separate view, never fills a steady quota.
+    steady=[r for r in previous if not r['flags']]
+    swing=[r for r in previous if r['flags']]
+    if capture is not None:
+        capture.extend(previous)
+    return dict(version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
+                counts=dict(data['counts'],ranking_pool=len(rows),sector_coverage=sum(bool(r['sector']) for r in rows),
+                            sector_scored=sum('industry_percentile' in r for r in candidates),eligible=len(candidates),steady=len(steady),swing=len(swing)),
+                items=steady[:10],swing=swing[:10])
 
 
 def read_board(root, market, now):
-    markets,meta={},{}
+    markets,meta,swing={},{},{}
     for m in ([market] if market else TIERS):
         end=str(endpoint(m,now))
         try:
             board=json.loads((root/'data/slow_trend'/f'{m}.json').read_text())
-            if board['market']!=m or board['session_date']!=end:
+            if board.get('version')!=VERSION or board['market']!=m or board['session_date']!=end:
                 raise ValueError('session mismatch')
             markets[m]=board['items']
+            swing[m]=board.get('swing',[])
             meta[m]={k:board[k] for k in ('session_date','generated_at','counts')}
+            if 'ranking_pool' not in meta[m]['counts']:
+                hist=json.loads((root/'data/slow_trend'/f'{m}.history.json').read_text())
+                if hist.get('session_date')==end and hist.get('market')==m:
+                    meta[m]['counts']['ranking_pool']=len(features(hist))
+            try:
+                evaluation=json.loads((root/'data/slow_trend'/f'{m}.evaluation.json').read_text())
+                if evaluation.get('session_date')==end and evaluation.get('version')==VERSION:
+                    meta[m]['evaluation']=evaluation['results']
+            except (OSError,ValueError,KeyError,AttributeError):
+                pass
         except (OSError, ValueError, KeyError):
             markets[m]=[]
             meta[m]=dict(session_date=end,pending=True)
     return dict(mode='slow',days=60,limit=10,market=market,markets=markets,meta=meta,
-                stale=any(v.get('pending') for v in meta.values()),version='slow-2')
+                stale=any(v.get('pending') for v in meta.values()),version=VERSION,swing=swing)

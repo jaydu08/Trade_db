@@ -56,6 +56,16 @@ CLOSURES = {
 }
 
 
+# HKEX SEHK CT/077/2026 and SSE 20261224_10842072.
+HOLIDAY_2027 = {
+    'HK': set('01-01 02-08 02-09 03-26 03-29 04-05 05-13 06-09 07-01 09-16 10-01 10-08 12-27'.split()),
+    'CN': set('01-01 02-05 02-08 02-09 02-10 02-11 02-12 04-05 05-03 05-04 05-05 06-09 09-15 10-01 10-04 10-05 10-06 10-07'.split()),
+}
+
+for _market, _dates in HOLIDAY_2027.items():
+    CLOSURES[_market].update({date.fromisoformat('2027-'+d): 'exchange holiday' for d in _dates})
+
+
 def closed_reason(market: str, day: date):
     if day.weekday() >= 5:
         return 'weekend'
@@ -97,7 +107,7 @@ def market_phase(market, now):
         if minute < 897:
             return 'open'
         return 'closing_auction' if minute < 900 else 'post_close'
-    # Exchange-announced 2026 half sessions; no inferred future-year holidays.
+    # Exchange-announced 2026/27 half sessions; no inferred future-year holidays.
     half_day = local.date() in HK_HALF_DAYS
     close = 720 if half_day else 960
     if minute < 540:

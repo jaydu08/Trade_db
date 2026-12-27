@@ -1,6 +1,6 @@
 <script setup lang="ts">
+import { computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { computed } from 'vue'
 import { useAuthStore } from '../stores/auth'
 
 const route = useRoute()
@@ -8,199 +8,109 @@ const router = useRouter()
 const auth = useAuthStore()
 
 const navItems = [
-  { path: '/list', label: 'List', icon: '📋' },
-  { path: '/holds', label: 'Holds', icon: '💼' },
-  { path: '/trend', label: 'Market Trend', icon: '📈' },
-  { path: '/trend/crypto', label: 'Crypto Trend', icon: '◈' },
-  { path: '/macro', label: '宏观商品', icon: '◉' },
+  { path: '/trend', label: 'Market Trend', short: '股票', title: '股票趋势' },
+  { path: '/trend/crypto', label: 'Crypto Trend', short: '加密', title: '加密趋势' },
+  { path: '/macro', label: '宏观与大宗', short: '宏观', title: '宏观与大宗' },
+  { path: '/list', label: '自选', short: '自选', title: '自选列表' },
+  { path: '/holds', label: '持仓', short: '持仓', title: '持仓与交易' },
 ]
 
-const pageTitle = computed(() => {
-  const item = navItems.find(n => n.path === route.path)
-  return item?.label || ''
-})
+const pageTitle = computed(() => navItems.find(n => n.path === route.path)?.title || '')
+watch(pageTitle, title => {
+  document.title = title ? title + ' · Trade DB' : 'Trade DB'
+}, { immediate: true })
 
 function handleLogout() {
   auth.logout()
+  document.title = 'Trade DB'
   router.push('/login')
 }
 </script>
 
 <template>
-  <div class="layout" :class="{ 'macro-layout': route.path === '/macro' }">
-    <aside class="sidebar">
-      <div class="sidebar-header">
-        <span class="logo">T</span>
-        <span class="logo-text">Trade DB</span>
-      </div>
-      <nav class="nav-list">
-        <router-link
-          v-for="item in navItems"
-          :key="item.path"
-          :to="item.path"
-          class="nav-item"
-          :class="{ active: route.path === item.path }"
-        >
-          <span class="nav-icon">{{ item.icon }}</span>
-          <span class="nav-label">{{ item.label }}</span>
+  <div class="layout">
+    <header class="masthead">
+      <div class="masthead-inner">
+        <router-link class="brand" to="/trend" aria-label="Trade DB 股票趋势">
+          <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect width="32" height="32" rx="8" fill="currentColor" />
+            <path d="M7 22V17H11V25H7V22ZM14 25V12H18V25ZM21 25V7H25V25Z" fill="#FAFCF4"/>
+            <path d="M7 7H18L7 14Z" fill="#A6D6A5"/>
+          </svg>
+          <span>Trade DB</span>
         </router-link>
-      </nav>
-      <div class="sidebar-footer">
-        <span class="user-name">{{ auth.username }}</span>
-        <button class="logout-btn" @click="handleLogout">退出</button>
+        <nav class="main-nav" aria-label="市场与账户">
+          <router-link
+            v-for="item in navItems" :key="item.path" :to="item.path"
+            class="nav-link" :class="{ active: route.path === item.path }"
+            :aria-label="item.title"
+          >
+            <span class="wide">{{ item.label }}</span>
+            <span class="short">{{ item.short }}</span>
+          </router-link>
+        </nav>
+        <div class="account">
+          <span class="user-name" :title="auth.username">{{ auth.username }}</span>
+          <button type="button" @click="handleLogout">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3H3V17H8M8 10H17M13.5 6.5L17 10L13.5 13.5"/>
+            </svg>退出
+          </button>
+        </div>
       </div>
-    </aside>
-    <main class="main-content">
-      <header class="top-bar">
-        <h1 class="page-title">{{ pageTitle }}</h1>
-      </header>
-      <div class="content-area">
-        <slot />
-      </div>
+    </header>
+    <main class="content-area" :class="{ portfolio: route.path === '/list' || route.path === '/holds' }">
+      <h1 v-if="route.path === '/list' || route.path === '/holds'">{{ pageTitle }}</h1>
+      <slot />
     </main>
   </div>
 </template>
 
 <style scoped>
 .layout {
-  display: flex;
+  --gutter: clamp(16px, 3vw, 52px);
   min-height: 100vh;
 }
-
-.sidebar {
-  width: var(--nav-width);
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  padding: 16px 12px;
-  position: fixed;
-  top: 0;
-  left: 0;
-  bottom: 0;
-  background: #FBFBFA;
+.masthead { background: white; border-bottom: 1px solid var(--border); }
+.masthead-inner, .content-area {
+  width: 100%;
+  max-width: calc(1680px + 2 * var(--gutter));
+  margin-inline: auto;
+  padding-inline: var(--gutter);
 }
-
-.sidebar-header {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 8px;
-  margin-bottom: 20px;
+.masthead-inner, .main-nav, .brand, .nav-link, .account, .account button { display: flex; align-items: center; }
+.masthead-inner { gap: clamp(20px, 4vw, 70px); min-height: 62px; }
+.brand { color: var(--accent); gap: 10px; white-space: nowrap; }
+.brand span { font-size: 18px; font-weight: 710; letter-spacing: -.65px; color: var(--text); }
+.main-nav { align-self: stretch; gap: clamp(18px, 2.25vw, 38px); }
+.nav-link { height: 100%; position: relative; color: var(--text-secondary); font-weight: 500; white-space: nowrap; }
+.nav-link:hover { color: var(--accent); }
+.nav-link.active { color: var(--accent); font-weight: 650; }
+.nav-link.active::after { position: absolute; content: ''; inset: auto 0 -1px; height: 3px; background: var(--accent); border-radius: 3px 3px 0 0; }
+.short { display: none; }
+.account { margin-left: auto; color: var(--text-secondary); font-size: 13px; gap: 14px; min-width: 0; }
+.user-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+.account button { color: inherit; font-size: 13px; gap: 5px; white-space: nowrap; padding-block: 10px; }
+.account button:hover { color: var(--red); }
+.content-area { padding-block: 24px 64px; }
+.content-area.portfolio { max-width: calc(1280px + 2 * var(--gutter)); }
+.content-area h1 { font-size: 24px; letter-spacing: -.4px; margin: 0 0 18px; }
+@media (max-width: 920px) {
+  .wide { display: none; }
+  .short { display: inline; }
+  .main-nav { gap: 26px; }
 }
-
-.logo {
-  width: 24px;
-  height: 24px;
-  background: var(--text);
-  color: white;
-  border-radius: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 12px;
-  font-weight: 700;
-}
-
-.logo-text {
-  font-weight: 600;
-  font-size: 14px;
-}
-
-.nav-list {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.nav-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border-radius: var(--radius);
-  color: var(--text-secondary);
-  text-decoration: none;
-  font-size: 14px;
-  transition: background 0.15s;
-}
-
-.nav-item:hover {
-  background: var(--bg-hover);
-  color: var(--text);
-}
-
-.nav-item.active {
-  background: var(--bg-hover);
-  color: var(--text);
-  font-weight: 500;
-}
-
-.nav-icon {
-  font-size: 16px;
-  width: 22px;
-  text-align: center;
-}
-
-.sidebar-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 10px;
-  border-top: 1px solid var(--border);
-  margin-top: 8px;
-}
-
-.user-name {
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-
-.logout-btn {
-  font-size: 12px;
-  color: var(--text-secondary);
-  padding: 4px 8px;
-  border-radius: 4px;
-}
-
-.logout-btn:hover {
-  background: var(--bg-hover);
-  color: var(--red);
-}
-
-.main-content {
-  flex: 1;
-  margin-left: var(--nav-width);
-  display: flex;
-  flex-direction: column;
-}
-
-.top-bar {
-  padding: 24px 40px 0;
-}
-
-.page-title {
-  font-size: 24px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.content-area {
-  padding: 24px 40px;
-  flex: 1;
-}
-.macro-layout .main-content,.macro-layout .content-area{min-width:0}
-@media(max-width:650px){
-  .macro-layout{display:block}
-  .macro-layout .sidebar{position:static;width:100%;padding:8px 10px;border-right:0;border-bottom:1px solid var(--border)}
-  .macro-layout .sidebar-header{display:none}
-  .macro-layout .nav-list{flex-direction:row;overflow-x:auto;flex:initial;gap:2px}
-  .macro-layout .nav-item{flex:0 0 auto;font-size:11px;padding:5px 7px;gap:4px}
-  .macro-layout .nav-icon{font-size:12px;width:auto}
-  .macro-layout .sidebar-footer{border:0;margin:4px 0 0;padding:0;justify-content:flex-end;gap:6px}
-  .macro-layout .user-name,.macro-layout .logout-btn{font-size:10px}
-  .macro-layout .main-content{margin-left:0;width:100%}
-  .macro-layout .content-area{padding:16px 10px}
-  .macro-layout .top-bar{display:none}
+@media (max-width: 680px) {
+  .masthead-inner { flex-wrap: wrap; gap: 0 16px; padding-top: 4px; }
+  .brand { gap: 7px; }
+  .brand span { font-size: 16px; }
+  .brand svg { width: 25px; height: 25px; }
+  .account { min-height: 40px; gap: 10px; }
+  .user-name { max-width: 25vw; }
+  .main-nav { order: 3; width: 100%; gap: 0; }
+  .nav-link { flex: 1; justify-content: center; height: 42px; }
+  .nav-link.active::after { inset-inline: 15%; }
+  .content-area { padding-block: 16px 48px; }
+  .content-area h1 { font-size: 21px; margin-bottom: 12px; }
 }
 </style>

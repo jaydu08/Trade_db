@@ -9,6 +9,7 @@ import datetime as dt
 import logging
 import time
 import threading
+from modules.market_sessions import us_ticker
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
 
@@ -857,7 +858,7 @@ def _trend_int_env(name: str, default: int, min_value: int, max_value: int) -> i
 def _trend_price_symbol(row: Dict[str, Any], market: str) -> str:
     raw = str(row.get("raw_symbol") or row.get("symbol") or "").strip()
     if market == "US":
-        return raw.split(".")[-1].strip().upper()
+        return us_ticker(raw)
     return raw
 
 
@@ -1097,7 +1098,7 @@ def get_trend(
     from sqlmodel import select
 
     calc = TrendCalculator()
-    raw = calc.calculate_trend(days=days, topn_override=limit)
+    raw = calc.calculate_trend(days=days, topn_override=limit, only_market=market_filter)
     if market_filter:
         raw = {market_filter: raw.get(market_filter, [])}
 
@@ -1253,6 +1254,22 @@ def get_trend(
     return {"days": days, "limit": limit, "market": market_filter, "markets": result}
 
 
+@app.get("/api/trend/close")
+def get_close_trend(market: str, days: int = 7, limit: int = Query(default=100, ge=10, le=200),
+                    user: UserContext = Depends(get_current_user)):
+    from modules.monitor.market_board import board, ROOT, BJT, WINDOWS, VENUES
+    if market not in VENUES or days not in WINDOWS:
+        raise HTTPException(status_code=400, detail="invalid market or period")
+    return board(ROOT,market,days,limit,dt.datetime.now(BJT))
+
+
+@app.get("/api/trend/pulse")
+def get_market_pulse(user: UserContext = Depends(get_current_user)):
+    from modules.monitor.market_board import pulse, ROOT, BJT, VENUES
+    now=dt.datetime.now(BJT)
+    return {"markets":[pulse(ROOT,m,now) for m in VENUES]}
+
+
 @app.get("/api/trend/slow")
 def get_slow_trend(
     limit: int = Query(default=100, ge=10, le=200),
@@ -1386,7 +1403,7 @@ def get_daily_hot_trend(
         def _display_symbol(symbol: str, market: str) -> str:
             sym = str(symbol or "").strip()
             if market == "US" and "." in sym:
-                return sym.split(".")[-1].strip().upper()
+                return us_ticker(sym)
             return sym
 
         def _is_hk_product(symbol: str, name: str) -> bool:
@@ -1948,7 +1965,7 @@ def get_heatmap_trend_push(
 
         def _normalize_symbol(sym: str) -> str:
             s = str(sym or "").strip()
-            return s.split(".")[-1].strip() if market_filter == "US" and s else s
+            return us_ticker(s) if market_filter == "US" and s else s
 
         with get_ledger_session() as session:
             seed_rows = session.exec(
@@ -2181,7 +2198,7 @@ def get_heatmap_trend_push(
         items = []
         for i, s in enumerate(picked, 1):
             raw_symbol = str(s.get("symbol", "") or "").strip()
-            display_symbol = raw_symbol.split(".")[-1].strip() if market_filter == "US" and raw_symbol else raw_symbol
+            display_symbol = us_ticker(raw_symbol) if market_filter == "US" and raw_symbol else raw_symbol
             if market_filter == "CN":
                 market_cap = _safe_float(s.get("total_mv_100m"))
             elif market_filter == "HK":
@@ -2243,7 +2260,7 @@ def _enrich_heatmap_market_cap(items: list, market: str):
         for item in items:
             raw_sym = item.get("symbol", "")
             # Strip exchange prefix for US (e.g., "105.INTC" -> "INTC")
-            sym = raw_sym.split(".")[-1] if "." in raw_sym else raw_sym
+            sym = us_ticker(raw_sym) if market=="US" else raw_sym
             try:
                 if market == "CN":
                     mc = get_cn_market_metrics(sym)
@@ -2261,7 +2278,7 @@ def _enrich_heatmap_market_cap(items: list, market: str):
 
 # --------------- Routes: Trading Days ---------------
 @app.get("/api/trading-days")
-def get_trading_days(month: str = Query(default=""), market: str = Query(default=""), user: UserContext = Depends(get_current_user)):
+def get_trading_days(month: str = Query(default=""), market: str = Query(default=""), user: UserContext = Depends(get_current_user), by_session: bool = False):
     """Return list of dates that have heatmap data for the given month."""
     from core.db import db_manager
     from domain.ledger.analytics import TrendDailyBar
@@ -2269,6 +2286,15 @@ def get_trading_days(month: str = Query(default=""), market: str = Query(default
 
     if not month:
         month = dt.date.today().strftime("%Y-%m")
+
+    if by_session:
+        from modules.monitor.market_board import daily_sessions, ROOT, VENUES, BJT
+        if market not in VENUES:
+            raise HTTPException(status_code=400, detail="Invalid market")
+        try:
+            return daily_sessions(ROOT,market,month,dt.datetime.now(BJT))
+        except ValueError:
+            raise HTTPException(status_code=400,detail="Invalid calendar month")
 
     # Parse month range
     year, mon = int(month[:4]), int(month[5:7])

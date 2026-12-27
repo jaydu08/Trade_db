@@ -226,6 +226,10 @@ def parse_fred_csv(raw):
                        'value': value, 'change': round(value - previous, 4) if previous is not None else None,
                        'asof': day, 'source': 'FRED / 原始发布机构',
                        'url': 'https://fred.stlouisfed.org/series/' + key})
+        if key in {'DGS2','DGS10','DFII10'}:
+            from modules.ingestion.treasury_curve import windows
+            from datetime import date
+            result[-1]['yield_windows']=windows({date.fromisoformat(d):v for d,v in values[-40:]},date.fromisoformat(day))
     return result
 
 
@@ -237,13 +241,27 @@ def fetch_fred():
     except Exception as exc:failure=exc
     required={'DGS2','DGS10','DFII10'};expected=str(expected_observation(datetime.now(ZoneInfo('Asia/Shanghai'))))
     latest={r['id']:r.get('asof','') for r in rows}
+    if not failure and any(latest.get(key,'')<expected for key in required):
+        try:
+            from modules.ingestion.treasury_curve import fetch_treasury
+            return merge_rates(rows,fetch_treasury(datetime.now(ZoneInfo('UTC')),rows))
+        except Exception as exc:
+            LOG.warning('Treasury XML not ready (%s), checking H.15',type(exc).__name__)
     if failure or any(latest.get(key,'')<expected for key in required):
         try:
             official=fetch_official_rates(ROOT)
             for row in official:row['fallback_reason']=str(failure)[:160] if failure else 'FRED daily yields absent or lag expected release'
             rows=merge_rates(rows,official)
         except Exception:
-            if not rows:raise
+            if not rows:
+                from modules.ingestion.treasury_curve import fetch_treasury
+                return fetch_treasury(datetime.now(ZoneInfo('UTC')),[])
+        if failure and any(r.get('asof','')<expected for r in rows if r['id'] in required):
+            try:
+                from modules.ingestion.treasury_curve import fetch_treasury
+                rows=merge_rates(rows,fetch_treasury(datetime.now(ZoneInfo('UTC')),rows))
+            except Exception as exc:
+                LOG.warning('Treasury XML not ready (%s), retaining dated H.15',type(exc).__name__)
     if not rows:raise ValueError('FRED and official daily-rate source unavailable')
     return rows
 
@@ -444,6 +462,12 @@ def commodity_movers():
 
 def get_dashboard():
     snapshot = read_snapshot()
+    from modules.ingestion.official_rates import expected_observation
+    expected = str(expected_observation(datetime.now(ZoneInfo('Asia/Shanghai'))))
+    for row in snapshot.get('macro', []):
+        if row.get('id') in ('DGS2','DGS10','DFII10'):
+            row['expected_observation_date'] = expected
+            row['stale'] = row.get('value') is None or str(row.get('asof'))[:10] != expected
     from modules.monitor.market_activity import stock_dashboard, crypto_dashboard
     try:
         movers, mover_date = commodity_movers()

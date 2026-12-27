@@ -57,7 +57,7 @@ class QuoteRateRecoveryTests(unittest.TestCase):
     def test_fred_denial_uses_official_source_without_proxy_or_key(self):
         from modules.monitor.macro_dashboard import fetch_fred
         rows=[dict(id=x,asof='2026-12-17',value=4) for x in ['DGS2','DGS10','DFII10']]
-        with patch('modules.monitor.macro_dashboard._fetch_fred_only',side_effect=RuntimeError('HTTP 403')),patch('modules.ingestion.official_rates.fetch_official_rates',return_value=rows):
+        with patch('modules.monitor.macro_dashboard._fetch_fred_only',side_effect=RuntimeError('HTTP 403')), patch('modules.ingestion.treasury_curve.fetch_treasury',side_effect=ValueError('no feed')), patch('modules.ingestion.official_rates.fetch_official_rates',return_value=rows):
             found=fetch_fred();self.assertEqual(len(found),3);self.assertIn('403',found[0]['fallback_reason'])
 
     def test_supplement_both_aliases_without_reranking_or_changing_stock_prices(self):

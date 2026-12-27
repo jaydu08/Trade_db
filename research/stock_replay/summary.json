@@ -1,0 +1,360 @@
+{
+  "start": "2026-06-29",
+  "through": "2026-12-25",
+  "holdout_from": "2026-11-16",
+  "input_sha256": "1dc68a790244366803ffb09abeb8307945ccb8ec7678c571d9fde3b44cc30aab",
+  "protocol": "diagnostic_only: dated close panel, no historical cap or point-in-time liquidity, not live rules; common complete top 3 outcome dates only",
+  "markets": {
+    "CN": {
+      "input": {
+        "rows": 67901,
+        "after_session_cutoff": 44651,
+        "invalid_session_rows": 748
+      },
+      "coverage": {
+        "dates": 98,
+        "full_21bars_candidates": 953,
+        "formed_dates": 71,
+        "outcome_incomplete": 15,
+        "excluded_sparse": 21,
+        "strict_full_60bars_candidates": 441,
+        "dates_60": 59,
+        "excluded_boundary": 6,
+        "sensitivity_broad_complete_dates": 0,
+        "sensitivity_broad_dates": 0
+      },
+      "phases": {
+        "dev": {
+          "days": 44,
+          "non_overlapping_days": 10,
+          "all_dates": {
+            "momentum": {
+              "mean_excess_pp": 0.4273,
+              "median_excess_pp": 0.6302,
+              "positive_days": 30
+            },
+            "steady": {
+              "mean_excess_pp": 0.3837,
+              "median_excess_pp": 0.5845,
+              "positive_days": 30
+            },
+            "risk_scaled": {
+              "mean_excess_pp": 0.9969,
+              "median_excess_pp": 1.1255,
+              "positive_days": 30
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 0.3034,
+              "median_excess_pp": 0.5529,
+              "positive_days": 29
+            }
+          },
+          "non_overlapping": {
+            "momentum": {
+              "mean_excess_pp": 0.6384,
+              "median_excess_pp": 1.6403,
+              "positive_days": 8
+            },
+            "steady": {
+              "mean_excess_pp": 0.4418,
+              "median_excess_pp": 1.1626,
+              "positive_days": 8
+            },
+            "risk_scaled": {
+              "mean_excess_pp": 1.4405,
+              "median_excess_pp": 1.8413,
+              "positive_days": 8
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 0.6072,
+              "median_excess_pp": 1.8315,
+              "positive_days": 8
+            }
+          }
+        },
+        "holdout": {
+          "days": 12,
+          "non_overlapping_days": 3,
+          "all_dates": {
+            "momentum": {
+              "mean_excess_pp": 4.2822,
+              "median_excess_pp": 2.852,
+              "positive_days": 9
+            },
+            "steady": {
+              "mean_excess_pp": 4.378,
+              "median_excess_pp": 2.852,
+              "positive_days": 9
+            },
+            "risk_scaled": {
+              "mean_excess_pp": 2.4315,
+              "median_excess_pp": 1.5855,
+              "positive_days": 8
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 4.4223,
+              "median_excess_pp": 2.852,
+              "positive_days": 9
+            }
+          },
+          "non_overlapping": {
+            "momentum": {
+              "mean_excess_pp": 3.2648,
+              "median_excess_pp": 3.3492,
+              "positive_days": 3
+            },
+            "steady": {
+              "mean_excess_pp": 2.7627,
+              "median_excess_pp": 3.3492,
+              "positive_days": 3
+            },
+            "risk_scaled": {
+              "mean_excess_pp": 2.764,
+              "median_excess_pp": 3.3492,
+              "positive_days": 3
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 3.2648,
+              "median_excess_pp": 3.3492,
+              "positive_days": 3
+            }
+          }
+        }
+      }
+    },
+    "HK": {
+      "input": {
+        "rows": 25865,
+        "after_session_cutoff": 15495,
+        "invalid_session_rows": 220
+      },
+      "coverage": {
+        "dates": 100,
+        "full_21bars_candidates": 1029,
+        "formed_dates": 81,
+        "outcome_incomplete": 12,
+        "excluded_sparse": 13,
+        "strict_full_60bars_candidates": 536,
+        "dates_60": 61,
+        "excluded_boundary": 6,
+        "sensitivity_broad_complete_dates": 0,
+        "sensitivity_broad_dates": 0
+      },
+      "phases": {
+        "dev": {
+          "days": 48,
+          "non_overlapping_days": 11,
+          "all_dates": {
+            "momentum": {
+              "mean_excess_pp": -0.0578,
+              "median_excess_pp": 0.0289,
+              "positive_days": 26
+            },
+            "steady": {
+              "mean_excess_pp": 0.0121,
+              "median_excess_pp": 0.1348,
+              "positive_days": 26
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -0.0857,
+              "median_excess_pp": 0.0455,
+              "positive_days": 27
+            },
+            "avoid_jump": {
+              "mean_excess_pp": -0.2274,
+              "median_excess_pp": -0.0237,
+              "positive_days": 22
+            }
+          },
+          "non_overlapping": {
+            "momentum": {
+              "mean_excess_pp": 0.1963,
+              "median_excess_pp": 0.3505,
+              "positive_days": 8
+            },
+            "steady": {
+              "mean_excess_pp": 0.2741,
+              "median_excess_pp": 0.3505,
+              "positive_days": 8
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -0.5198,
+              "median_excess_pp": 0.1025,
+              "positive_days": 7
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 0.0143,
+              "median_excess_pp": 0.3505,
+              "positive_days": 7
+            }
+          }
+        },
+        "holdout": {
+          "days": 21,
+          "non_overlapping_days": 5,
+          "all_dates": {
+            "momentum": {
+              "mean_excess_pp": -1.7739,
+              "median_excess_pp": -1.6009,
+              "positive_days": 1
+            },
+            "steady": {
+              "mean_excess_pp": -1.6618,
+              "median_excess_pp": -1.6009,
+              "positive_days": 2
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -1.3448,
+              "median_excess_pp": -1.3474,
+              "positive_days": 4
+            },
+            "avoid_jump": {
+              "mean_excess_pp": -1.1683,
+              "median_excess_pp": -1.3474,
+              "positive_days": 4
+            }
+          },
+          "non_overlapping": {
+            "momentum": {
+              "mean_excess_pp": -1.3372,
+              "median_excess_pp": -1.3474,
+              "positive_days": 1
+            },
+            "steady": {
+              "mean_excess_pp": -0.7418,
+              "median_excess_pp": -0.0119,
+              "positive_days": 2
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -1.1366,
+              "median_excess_pp": -0.5061,
+              "positive_days": 1
+            },
+            "avoid_jump": {
+              "mean_excess_pp": -0.5632,
+              "median_excess_pp": -0.0119,
+              "positive_days": 2
+            }
+          }
+        }
+      }
+    },
+    "US": {
+      "input": {
+        "rows": 157606,
+        "after_session_cutoff": 52858,
+        "invalid_session_rows": 508
+      },
+      "coverage": {
+        "dates": 100,
+        "full_21bars_candidates": 10220,
+        "formed_dates": 78,
+        "outcome_incomplete": 10,
+        "strict_full_60bars_candidates": 384,
+        "dates_60": 61,
+        "sensitivity_broad_dates": 29,
+        "sensitivity_broad_complete_dates": 26,
+        "excluded_sparse": 16,
+        "excluded_boundary": 6
+      },
+      "phases": {
+        "dev": {
+          "days": 61,
+          "non_overlapping_days": 13,
+          "all_dates": {
+            "momentum": {
+              "mean_excess_pp": -0.2853,
+              "median_excess_pp": -0.519,
+              "positive_days": 25
+            },
+            "steady": {
+              "mean_excess_pp": 0.7285,
+              "median_excess_pp": 0.0834,
+              "positive_days": 31
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -0.0957,
+              "median_excess_pp": -0.3827,
+              "positive_days": 23
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 0.6493,
+              "median_excess_pp": 0.8398,
+              "positive_days": 37
+            }
+          },
+          "non_overlapping": {
+            "momentum": {
+              "mean_excess_pp": -0.3102,
+              "median_excess_pp": -0.9973,
+              "positive_days": 5
+            },
+            "steady": {
+              "mean_excess_pp": 0.9246,
+              "median_excess_pp": 0.5738,
+              "positive_days": 7
+            },
+            "risk_scaled": {
+              "mean_excess_pp": 0.6494,
+              "median_excess_pp": -0.0428,
+              "positive_days": 6
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 0.7395,
+              "median_excess_pp": 0.9348,
+              "positive_days": 8
+            }
+          }
+        },
+        "holdout": {
+          "days": 7,
+          "non_overlapping_days": 2,
+          "all_dates": {
+            "momentum": {
+              "mean_excess_pp": -5.3986,
+              "median_excess_pp": -4.5185,
+              "positive_days": 2
+            },
+            "steady": {
+              "mean_excess_pp": -6.2534,
+              "median_excess_pp": -1.6642,
+              "positive_days": 3
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -5.1339,
+              "median_excess_pp": -5.4879,
+              "positive_days": 2
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 3.4813,
+              "median_excess_pp": 1.256,
+              "positive_days": 5
+            }
+          },
+          "non_overlapping": {
+            "momentum": {
+              "mean_excess_pp": -9.5766,
+              "median_excess_pp": -9.5766,
+              "positive_days": 0
+            },
+            "steady": {
+              "mean_excess_pp": -4.5496,
+              "median_excess_pp": -4.5496,
+              "positive_days": 1
+            },
+            "risk_scaled": {
+              "mean_excess_pp": -4.6478,
+              "median_excess_pp": -4.6478,
+              "positive_days": 1
+            },
+            "avoid_jump": {
+              "mean_excess_pp": 0.0801,
+              "median_excess_pp": 0.0801,
+              "positive_days": 1
+            }
+          }
+        }
+      }
+    }
+  }
+}

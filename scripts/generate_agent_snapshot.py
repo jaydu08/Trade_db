@@ -713,6 +713,9 @@ def macro_snapshot(root, now):
                                      value=number(item.get("value")), unit=item.get("unit"),
                                      change_pct=number(item.get("change_pct")) if daily_eligible else None,
                                      reported_change_pct=number(item.get('change_pct')),
+                                     change_bp=round(100*number(item['change']),2) if daily_eligible
+                                     and item.get('id') in {'DGS2','DGS10','DFII10'} and item.get('unit')=='%'
+                                     and number(item.get('change')) is not None else None,
                                      eligible_for_daily_change=daily_eligible,
                                      daily_change_exclusion_reason=None if daily_eligible else reason or 'quote not observed on report local date',
                                      change_basis=item.get('change_basis'), observed_at=asof,

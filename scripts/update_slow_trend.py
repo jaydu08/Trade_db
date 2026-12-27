@@ -10,14 +10,18 @@ from dotenv import load_dotenv
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 load_dotenv(ROOT/'.env')
-from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint
+from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint, VERSION
 from modules.ingestion.institutional_factor import get_institutional_change_map
 
 
 def update(folder,m):
+    from modules.monitor.forward_book import refresh_metrics
     path=folder/f'{m}.json'
     end=endpoint(m,datetime.now(BJT))
-    if path.exists() and json.loads(path.read_text()).get('session_date')==str(end):
+    existing=json.loads(path.read_text()) if path.exists() else {}
+    if (existing.get('session_date')==str(end) and existing.get('version')==VERSION
+            and (folder/'research'/m/f'{end}.{VERSION}.json.gz').exists()):
+        refresh_metrics(folder,m,end)
         return
     cache=folder/f'{m}.history.json'
     previous=json.loads(cache.read_text()) if cache.exists() else None
@@ -25,16 +29,27 @@ def update(folder,m):
         data=previous
     else:
         data=gather(ROOT,m,end,previous)
+    from modules.ingestion.listed_sectors import enrich
+    enrich(folder,data,end)
     print(m,end,data['counts'],flush=True)
-    board=rank(data,get_institutional_change_map)
+    capture=[]
+    board=rank(data,get_institutional_change_map,capture)
     if endpoint(m,datetime.now(BJT))!=end:
         raise ValueError('session rolled during collection')
+    from modules.monitor.forward_book import freeze
     cached=cache.with_suffix('.tmp')
     cached.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False))
     cached.replace(cache)
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(board,ensure_ascii=False,allow_nan=False))
     tmp.replace(path)
+    freeze(folder,data,board,capture)
+    refresh_metrics(folder,m,end)
+    try:
+        from modules.monitor.long_window import supplement
+        supplement(folder,m,end,data,limit=15)
+    except Exception:
+        traceback.print_exc()
     print(m,'published',board['counts'],flush=True)
 
 

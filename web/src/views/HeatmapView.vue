@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, onMounted, watch, computed } from "vue"
-import { ElMessage } from "element-plus"
+import { ref, onMounted, onUnmounted, watch, computed } from "vue"
+import { ElMessage, ElDatePicker, ElTable, ElTableColumn, ElLoadingDirective as vLoading } from "element-plus"
 import api from "../api"
 
 interface HeatmapItem {
@@ -24,8 +24,17 @@ const markets = ["CN", "HK", "US"]
 const trendWindows = [1, 3, 7, 30, 90, 180]
 const props = defineProps<{ initialMarket?: string }>()
 const activeMarket = ref(props.initialMarket || "CN")
+const compactScreen = window.matchMedia('(max-width: 620px)')
+const compact = ref(compactScreen.matches)
+function syncScreen() { compact.value = compactScreen.matches }
+onMounted(() => compactScreen.addEventListener('change', syncScreen))
+onUnmounted(() => compactScreen.removeEventListener('change', syncScreen))
 const selectedMonth = ref(`${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}`)
 const selectedDate = ref("")
+const archiveDates = ref<Record<string,string>>({})
+const expected = ref('')
+const message = ref('')
+let comparisonRequestId=0
 const tradingDays = ref<string[]>([])
 const items = ref<HeatmapItem[]>([])
 const boardSource = ref('')
@@ -46,32 +55,53 @@ const trendQuotaRule = computed(() => {
   return "3 Large + 5 Mid + 2 Small"
 })
 
-async function fetchTradingDays(month?: string) {
+async function fetchTradingDays(month?: string):Promise<void> {
   const m = month || selectedMonth.value
+  if (!m) return
   selectedMonth.value = m
+  ++boardRequestId
+  ++comparisonRequestId
+  loading.value=false
+  showComparison.value=false
+  selectedDate.value=''
+  items.value=[]
+  message.value=''
+  boardSource.value=''
+  trendItems.value=[]
+  trendLoading.value=false
+  tradingDays.value=[]
   const requestId = ++calendarRequestId
   try {
-    const res = await api.get("/trading-days", { params: { month: m, market: activeMarket.value } })
+    const res = await api.get("/trading-days", { params: { month: m, market: activeMarket.value, by_session:true } })
     if (requestId !== calendarRequestId) return
+    if(!month && !res.data.days?.length && res.data.latest && !res.data.latest.startsWith(m)){
+      return await fetchTradingDays(res.data.latest.slice(0,7))
+    }
     tradingDays.value = res.data.days || []
+    archiveDates.value=res.data.archive_dates||{}
+    expected.value=res.data.expected
+    if(!tradingDays.value.length) message.value='所选月份暂无有效交易日归档'
     selectedDate.value = tradingDays.value[tradingDays.value.length - 1] || ''
     items.value = []
     boardSource.value = ''
     await fetchHeatmap()
-  } catch {}
+  } catch { if(requestId===calendarRequestId) message.value="交易日历加载失败" }
 }
 
 async function fetchHeatmap() {
   if (!selectedDate.value) return
+  message.value=''
+  items.value=[]
+  boardSource.value=''
   const requestId = ++boardRequestId
   loading.value = true
   try {
     const res = await api.get("/heatmap", {
-      params: { date: selectedDate.value, market: activeMarket.value }
+      params: { date: archiveDates.value[selectedDate.value] || selectedDate.value, market: activeMarket.value }
     })
     if (requestId === boardRequestId) { items.value = res.data.items || []; boardSource.value = res.data.board_source || '' }
   } catch {
-    if (requestId === boardRequestId) ElMessage.error("加载TG日榜失败")
+    if (requestId === boardRequestId) message.value = "日榜加载失败，请重新选择交易日"
   } finally {
     if (requestId === boardRequestId) loading.value = false
   }
@@ -79,18 +109,21 @@ async function fetchHeatmap() {
 
 async function fetchTrendPush() {
   if (!selectedDate.value) return
+  const requestId=++comparisonRequestId
   trendLoading.value = true
   try {
     const res = await api.get("/heatmap/trend-push", {
-      params: { date: selectedDate.value, days: trendDays.value, market: activeMarket.value },
+      params: { date: archiveDates.value[selectedDate.value] || selectedDate.value, days: trendDays.value, market: activeMarket.value },
       timeout: 60000,
     })
+    if(requestId!==comparisonRequestId) return
     trendItems.value = res.data.items || []
   } catch (e: any) {
+    if(requestId!==comparisonRequestId) return
     trendItems.value = []
     ElMessage.error(e?.response?.data?.detail || "加载Trend算法榜失败")
   } finally {
-    trendLoading.value = false
+    if(requestId===comparisonRequestId) trendLoading.value = false
   }
 }
 
@@ -126,7 +159,8 @@ function pctClass(v: number) {
 }
 
 function formatPct(v: number) {
-  return `${v > 0 ? "+" : ""}${Number(v || 0).toFixed(2)}%`
+  if (v == null || !Number.isFinite(Number(v))) return '—'
+  return `${v > 0 ? "+" : ""}${Number(v).toFixed(2)}%`
 }
 
 function formatDate(v?: string) {
@@ -134,12 +168,14 @@ function formatDate(v?: string) {
 }
 
 function rowTags(row: HeatmapItem) {
-  const tag = (row.catalyst_tags || '').trim()
+  const tag = (row.catalyst_tags || '').split('|').map(x=>x.trim()).filter(x=>!['LLM不可用','搜索无结果','暂无新闻催化'].includes(x)).join(' · ')
   if (tag && !['LLM不可用', '搜索无结果'].includes(tag)) return tag
   return row.industry_label || '暂无已核实催化'
 }
 
 function handleDateChange(val: string) {
+  if(!val)return
+  ++comparisonRequestId
   selectedDate.value = val
   showComparison.value = false
   fetchBoth()
@@ -170,7 +206,7 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
       </div>
       <el-date-picker
         :model-value="selectedDate"
-        type="date"
+        type="date" :clearable="false"
         format="YYYY-MM-DD"
         value-format="YYYY-MM-DD"
         placeholder="选择日期"
@@ -180,8 +216,9 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
         style="width: 150px"
       />
       <input v-model="selectedMonth" type="month" aria-label="选择日榜月份" @change="fetchTradingDays(selectedMonth)" />
-      <span class="board-hint">{{ boardSource === 'tg_selected_snapshot' ? '分层精选：与 TG 同一次选股快照' : '历史旧榜单：旧 Heatmap 选股快照，未必与当日 TG 完全一致' }} · 可按月份与日期回看</span>
-      <button v-if="boardSource !== 'tg_selected_snapshot'" class="compare-toggle" @click="showComparison = !showComparison">{{ showComparison ? '收起算法对照' : '查看分层算法对照' }}</button>
+      <span v-if="message">{{message}}</span>
+      <span v-else-if="boardSource" class="board-hint">{{ boardSource === 'tg_selected_snapshot' ? '分层精选：与 TG 同一次选股快照' : '历史旧榜单：旧 Heatmap 选股快照，未必与当日 TG 完全一致' }} · 可按月份与日期回看</span>
+      <button v-if="boardSource && boardSource !== 'tg_selected_snapshot'" class="compare-toggle" @click="showComparison = !showComparison">{{ showComparison ? '收起算法对照' : '查看分层算法对照' }}</button>
       <div v-if="showComparison" class="days-group">
         <span class="days-label">Trend窗口</span>
         <button
@@ -198,28 +235,32 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
       <section class="panel-card heatmap-panel">
         <div class="panel-head">
           <div>
-            <h2>1天分层精选</h2>
-            <p>{{ selectedDate || "-" }} · {{ boardSource === 'tg_selected_snapshot' ? '当日 TG 选股快照' : '历史 Heatmap 选股快照' }}</p>
+            <h2>当日分层精选</h2>
+            <p>交易日 {{ selectedDate || '—' }} <span v-if="archiveDates[selectedDate] && selectedDate!==archiveDates[selectedDate]"> · 北京归档 {{archiveDates[selectedDate]}}</span><span v-if="boardSource"> · {{ boardSource === 'tg_selected_snapshot' ? '当日 TG 选股快照' : '历史 Heatmap 选股快照' }}</span></p>
           </div>
           <span class="count-pill">{{ items.length }}只</span>
         </div>
 
-        <el-table :data="items" v-loading="loading" size="small" class="compact-table">
-          <el-table-column prop="rank" label="#" width="42" align="center" />
-          <el-table-column label="标的" min-width="138" show-overflow-tooltip>
+        <el-table :empty-text="message || '暂无当日精选'" :data="items" v-loading="loading" size="small" class="compact-table">
+          <el-table-column v-if="!compact" prop="rank" label="#" width="42" align="center" />
+          <el-table-column :label="compact ? '标的 / 资料' : '标的'" :min-width="compact ? 115 : 138" show-overflow-tooltip>
             <template #default="{ row }">
-              <div class="stock-cell">
+              <button v-if="compact" class="stock-cell profile-link" @click="emit('select-stock', { symbol: row.raw_symbol || row.symbol, name: row.name, market: activeMarket, catalyst_tags: rowTags(row) === '暂无已核实催化' ? '' : rowTags(row) })">
+                <span class="symbol">{{ row.symbol }} ↗</span>
+                <span class="name">{{ row.name }}</span>
+              </button>
+              <div v-else class="stock-cell">
                 <span class="symbol">{{ row.symbol }}</span>
                 <span class="name">{{ row.name }}</span>
               </div>
             </template>
           </el-table-column>
-          <el-table-column label="公司" width="76">
+          <el-table-column v-if="!compact" label="公司" width="76">
             <template #default="{ row }">
               <button class="profile-link" @click="emit('select-stock', { symbol: row.raw_symbol || row.symbol, name: row.name, market: activeMarket, catalyst_tags: rowTags(row) === '暂无已核实催化' ? '' : rowTags(row) })">了解 ↗</button>
             </template>
           </el-table-column>
-          <el-table-column label="现价" width="88" align="right">
+          <el-table-column label="收盘价" :width="compact ? 76 : 88" align="right">
             <template #default="{ row }">{{ row.close ? Number(row.close).toFixed(2) : '-' }}</template>
           </el-table-column>
           <el-table-column label="涨幅" width="78" align="right">
@@ -403,6 +444,8 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
 }
 @media (max-width: 760px) {
   .heatmap-view { max-width: 100%; }
+  .panel-card { padding: 8px; }
+  button.stock-cell { text-align: left; }
   .toolbar { gap: 8px; }
   .tab-btn, .days-btn { padding: 5px 8px; }
   .days-group { max-width: 100%; overflow-x: auto; }

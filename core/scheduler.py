@@ -399,14 +399,26 @@ class TaskScheduler:
 
     def _job_cn_heatmap(self):
         """Job: 生成A股热门榜单"""
+        from modules.market_sessions import archive_trading_day
+        if not archive_trading_day("CN", dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()):
+            logger.info("Skip CN heatmap on exchange holiday")
+            return
         self._run_job("cn_heatmap", heatmap_service.process_and_notify, "CN")
 
     def _job_hk_heatmap(self):
         """Job: 生成港股热门榜单"""
+        from modules.market_sessions import archive_trading_day
+        if not archive_trading_day("HK", dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()):
+            logger.info("Skip HK heatmap on exchange holiday")
+            return
         self._run_job("hk_heatmap", heatmap_service.process_and_notify, "HK")
 
     def _job_us_heatmap(self):
         """Job: 生成美股热门榜单"""
+        from modules.market_sessions import archive_trading_day
+        if not archive_trading_day("US", dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()):
+            logger.info("Skip US heatmap on exchange holiday")
+            return
         self._run_job("us_heatmap", heatmap_service.process_and_notify, "US")
 
     def _job_us_asset_universe_sync(self):

@@ -1,0 +1,311 @@
+"""Read-only, exchange-close Market Trend. No network in the request path."""
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from contextlib import closing
+from datetime import date, datetime, timedelta
+import json
+import math
+from pathlib import Path
+import sqlite3
+from statistics import median
+from threading import Lock
+from time import monotonic
+
+from modules.market_sessions import archive_trading_day
+from modules.monitor.slow_trend import VERSION, BJT, canonical, endpoint, equity, features, sessions, trading
+
+ROOT = Path(__file__).resolve().parents[2]
+WINDOWS = (3, 7, 14, 30, 60, 90, 180)
+VENUES = ('CN','HK','US')
+PRIORITY = {'agent_us_verified_close': 5, 'heatmap': 4, 'daily_hot': 3,
+            'trend_pool_refresh_eod': 2, 'trend_pool_history_backfill': 1}
+CACHE = {}
+LOCKS = {m: Lock() for m in VENUES}
+
+
+def read_file(path):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def period_base(market, end, days):
+    base = end - timedelta(days=days)
+    while not trading(market,base):
+        base -= timedelta(days=1)
+    return base
+
+
+def daily_sessions(root, m, month, now):
+    """Use trading dates in UI; retain fixed original storage key for every TG list."""
+    first = date.fromisoformat(month + '-01')
+    after = (first.replace(day=28)+timedelta(days=4)).replace(day=1)
+    last = endpoint(m, now)
+    paths = (root/'data/tg_daily_boards').glob(m+'_*.json')
+    days = {}
+    for p in paths:
+        try:
+            day = date.fromisoformat(p.stem.split('_')[1])
+            session = archive_trading_day(m, day)
+        except (ValueError, IndexError):
+            continue
+        if session and session <= last:
+            days[str(session)]=str(day)
+    offset = timedelta(days=int(m=='US'))
+    with closing(sqlite3.connect(f"file:{root}/data/ledger.db?mode=ro",uri=True)) as db:
+        for (raw,) in db.execute("""SELECT DISTINCT date FROM trenddailybar WHERE
+                market=? AND source='heatmap' AND date>=? AND date<?""",
+                (m,str(first+offset),str(after+offset))):
+            try:
+                day = archive_trading_day(m,date.fromisoformat(raw))
+            except (TypeError, ValueError):
+                continue
+            if day and day<=last:
+                days.setdefault(str(day),raw)
+    visible = {k:days[k] for k in sorted(days) if k.startswith(month)}
+    return dict(month=month,market=m,days=list(visible),archive_dates=visible,
+                latest=max(days,default=None),expected=str(last))
+
+
+def valid_row(r):
+    return (isinstance(r,dict) and isinstance(r.get('prices'),list) and len(r['prices'])==60
+            and all(isinstance(p,(float,int)) and math.isfinite(p) and p>0 for p in r['prices']))
+
+
+def pulse(root, m, now):
+    expected = endpoint(m,now)
+    data = read_file(root/'data/slow_trend'/f'{m}.history.json')
+    out = dict(market=m,session_date=str(expected),pending=True)
+    if data.get('session_date') != str(expected) or data.get('market') != m:
+        return out
+    try:
+        eligible = {r['symbol'] for r in features(data)}
+    except (TypeError,KeyError,ValueError,IndexError,StopIteration):
+        return out
+    closes = [r['prices'] for r in data.get('rows',[]) if valid_row(r) and r['symbol'] in eligible]
+    if not closes:
+        return out
+    moves = [100*(p[-1]/p[-2]-1) for p in closes]
+    above = sum(p[-1] > sum(p[-20:])/20 for p in closes)
+    return dict(out,pending=False,count=len(closes),up=sum(x>0 for x in moves),
+                down=sum(x<0 for x in moves),median=round(median(moves),2),
+                above_ma20_pct=round(100*above/len(closes),1))
+
+
+def pct(sorted_values,x):
+    return 50*(bisect_left(sorted_values,x)+bisect_right(sorted_values,x))/len(sorted_values)
+
+
+def clean_tags(text):
+    return ' · '.join(x.strip() for x in (text or '').split('|')
+                      if x.strip() not in ('','LLM不可用','搜索无结果','暂无新闻催化','unknown','Unknown'))[:160]
+
+
+def load_panel(root,m,end):
+    """One bounded read of public market columns. Never substitute ingestion date for US close."""
+    lo=period_base(m,end,180)
+    start,stop=str(lo),str(end+timedelta(days=int(m=='US')))
+    panel=defaultdict(dict)
+    seed=defaultdict(set)
+    tags={}
+    names={}
+    cap={}
+    info={}
+    quality=Counter()
+    calendar={}
+    def session(raw,history=False):
+        if (raw,history) not in calendar:
+            try:
+                d=date.fromisoformat(raw)
+                day=(d if trading(m,d) else None) if history else archive_trading_day(m,d)
+            except (TypeError,ValueError):
+                day=None
+            calendar[raw,history]=day if day and lo<=day<=end else None
+        return calendar[raw,history]
+    with closing(sqlite3.connect(f'file:{root}/data/ledger.db?mode=ro',uri=True,timeout=2)) as db:
+        db.execute('BEGIN')
+        for raw,s,name,price,amt,src,tag in db.execute("""SELECT date,symbol,name,close,amount,source,catalyst_tags
+                FROM trenddailybar WHERE date BETWEEN ? AND ? AND market=? AND close>0
+                ORDER BY date,id""",(start,stop,m)):
+            if src not in PRIORITY or not s or not isinstance(price,(float,int)) or not math.isfinite(price):
+                continue
+            day=session(raw,src=='trend_pool_history_backfill')
+            if not day:
+                quality['outside_session']+=1
+                continue
+            key=canonical(s,m)
+            prior=panel[key].get(day)
+            if prior:
+                if not prior[0] or abs(prior[0]/price-1)>.005:
+                    quality['conflicting_bars']+=1
+                    if prior[2]==PRIORITY[src]:
+                        panel[key][day]=(None,0,prior[2],src)
+                        continue
+                if prior[2] > PRIORITY[src]:
+                    continue
+            panel[key][day]=(price,amt if isinstance(amt,(int,float)) and amt>0 and math.isfinite(amt) else None,PRIORITY[src],src)
+            if name:
+                names[key]=name
+            if tag and src=='heatmap':
+                tags[key]=(day,clean_tags(tag))
+        for raw,s in db.execute('SELECT date,symbol FROM trendseedpool WHERE market=? AND date BETWEEN ? AND ?',(m,start,stop)):
+            day=session(raw)
+            if day:
+                seed[canonical(s,m)].add(day)
+    slow=root/'data/slow_trend'
+    hist=read_file(slow/f'{m}.history.json')
+    if hist.get('session_date')==str(end) and hist.get('market')==m:
+        dates=sessions(m,end,60)
+        for row in hist.get('rows',[]):
+            if not valid_row(row) or not row.get('symbol'):
+                continue
+            k=row['symbol']
+            names[k]=row.get('name') or names.get(k,'')
+            cap[k]=row.get('cap')
+            info[k]=(row.get('sector'),row.get('sector_source'),row.get('sector_asof'))
+            for d,p in zip(dates,row['prices'],strict=True):
+                amount=row.get('amount') if d==end else None
+                panel[k][d]=(p,amount if isinstance(amount,(int,float)) and math.isfinite(amount) and amount>0 else None,6,'Tencent EOD')
+    long=read_file(slow/f'{m}.long.json')
+    if long.get('session_date')==str(end):
+        for k,prices in long.get('rows',{}).items():
+            if k not in panel or lo in panel[k] or not isinstance(prices,dict):
+                continue
+            # Require the latest overlap to agree with our independent daily bars.
+            anchor=max((d for d in panel[k] if str(d) in prices and panel[k][d][0]),default=None)
+            if not anchor or (end-anchor).days>45 or str(lo) not in prices:
+                continue
+            if any(not isinstance(v,(float,int)) or not math.isfinite(v) or v<=0 for v in prices.values()):
+                continue
+            if not math.isclose(panel[k][anchor][0],prices[str(anchor)],rel_tol=.001):
+                quality['secondary_mismatch']+=1
+                continue
+            for raw,value in prices.items():
+                day=session(raw,True)
+                if day:
+                    panel[k].setdefault(day,(value,None,0,'Yahoo close'))
+    board=read_file(slow/f'{m}.json')
+    evidence={r['symbol']:r for r in board.get('items',[])+board.get('swing',[])
+              if board.get('session_date')==str(end) and board.get('version')==VERSION}
+    return panel,seed,names,cap,info,tags,quality,evidence
+
+
+def close_board(root,m,end,days,limit,inputs=None):
+    panel,seed,names,caps,sectors,tags,stats,evidence=inputs or load_panel(root,m,end)
+    stats=stats.copy()
+    base=period_base(m,end,days)
+    rows=[]
+    for sym,series in panel.items():
+        name=names.get(sym,'')
+        if not equity(sym,name,m):
+            stats['non_equity']+=1
+            continue
+        if end not in series or not series[end][0]:
+            stats['missing_end']+=1
+            continue
+        if base not in series or not series[base][0]:
+            stats['missing_base']+=1
+            continue
+        last,amount,_,source=series[end]
+        points=[series[d][0] for d in sorted(series) if base<=d<=end and series[d][0]]
+        if any(not .52 < b/a < 1.9 for a,b in zip(points,points[1:])):
+            stats['possible_corporate_action']+=1
+            continue
+        ret=100*(last/points[0]-1)
+        # For a period with insufficient observations, do not infer a path.
+        visits=sum(base < d <=end for d in seed[sym])
+        tag=tags[sym][1] if sym in tags and base < tags[sym][0] <=end else ''
+        label,provider,observed=sectors.get(sym,(None,None,None))
+        rows.append(dict(symbol=sym,name=name,price=last,price_date=str(end),
+            return_pct=round(ret,3),amount=amount,market_cap=caps.get(sym),sector=label,
+            sector_source=provider,sector_asof=observed,
+            days_on_list=visits,catalyst_tags=tag,
+            source=source,base_source=series[base][3],baseline_date=str(base),
+            observed_bars=len(points)))
+    returns=sorted(r['return_pct'] for r in rows)
+    amounts=sorted(r['amount'] for r in rows if r['amount'])
+    med=median(returns) if rows else None
+    groups=defaultdict(list)
+    for row in rows:
+        if row['sector']:
+            groups[row['sector']].append(row['return_pct'])
+    waves=[]
+    for label,group in groups.items():
+        up=sum(ret>0 for ret in group)
+        if len(group)>=5 and up>len(group)/2 and median(group)>max(0,med):
+            waves.append(dict(name=label,up=up,count=len(group),median_pct=round(median(group),2)))
+    waves.sort(key=lambda r:(-r['median_pct'],-r['count'],r['name']))
+    winners=[]
+    for r in rows:
+        if r['return_pct']<=0:
+            continue
+        strength=pct(returns,r['return_pct'])
+        liquidity=pct(amounts,r['amount']) if r['amount'] and len(amounts)>=10 else None
+        # Return leadership dominates. Turnover and repeated selection are supporting evidence.
+        score=.75*strength+10*min(1,r['days_on_list']/min(3,days))
+        score=score+.15*liquidity if liquidity is not None else score/.85
+        r.update(trend_score=round(score,2),market_percentile=round(strength,1),
+                 liquidity_percentile=round(liquidity,1) if liquidity is not None else None,
+                 excess_pp=round(r['return_pct']-med,2))
+        peers=groups.get(r['sector'],[])
+        if len(peers)>=5:
+            r.update(peer_count=len(peers),sector_excess_pp=round(r['return_pct']-median(peers),2))
+        winners.append(r)
+    winners.sort(key=lambda r:(-r['trend_score'],-r['return_pct'],r['symbol']))
+    pending=len(rows)<10
+    selected=[] if pending else winners[:limit]
+    for r in selected:
+        e=evidence.get(r['symbol'],{})
+        for key in ('capital_signal_items','capital_signal_coverage','capital_signal_score'):
+            if key in e:
+                r[key]=e[key]
+    meta=dict(session_date=str(end),baseline_date=str(base),pending=pending,
+              sector_leaders=[] if pending else waves[:3],sector_coverage=sum(map(len,groups.values())),
+              median_pct=round(med,2) if med is not None else None,
+              counts=dict(valid=len(rows),eligible=len(winners),amounts=len(amounts),**stats))
+    meta.update(window='calendar_days',price_basis='price_only_unverified_adjustment',scope='trend_candidate_pool',currency={'CN':'CNY','US':'USD','HK':'HKD'}[m])
+    return dict(version='close-1',market=m,days=days,limit=limit,markets={m:selected},
+                meta={m:meta},stale=pending)
+
+
+def cached_signals(m, boards):
+    """One lookup per visible symbol. Never start remote enrichment on an HTTP request."""
+    from modules.ingestion.institutional_factor import _capital_cache_key, _is_capital_fresh
+    from core.cache import get_cache
+    lookup={}
+    for response in boards.values():
+        for row in response['markets'][m]:
+            key=row['symbol']
+            if row.get('capital_signal_items'):
+                continue
+            if key not in lookup:
+                item=get_cache(_capital_cache_key(m,key))
+                lookup[key]=(item.get('capital_signal') or {}) if isinstance(item,dict) and _is_capital_fresh(item) else {}
+            sig=lookup[key]
+            if sig.get('items'):
+                row['capital_signal_items']=sig['items']
+                row['capital_signal_score']=sig.get('score')
+
+
+def board(root,m,days,limit,now):
+    end=endpoint(m,now)
+    key=(root,m,end)
+    with LOCKS[m]:
+        current=monotonic()
+        if key not in CACHE or current-CACHE[key][0]>=180:
+            inputs=load_panel(root,m,end)
+            boards={n:close_board(root,m,end,n,200,inputs) for n in WINDOWS}
+            if root == ROOT:
+                try:
+                    cached_signals(m,boards)
+                except (TypeError,ValueError,KeyError,AttributeError,OSError,sqlite3.Error):
+                    import logging
+                    logging.getLogger(__name__).warning('Ignoring invalid cached signal for %s',m)
+            # Retain only the compact result, never the full price panel.
+            for old in tuple(CACHE):
+                if old[1]==m:
+                    CACHE.pop(old,None)
+            CACHE[key]=(current,boards)
+        result=CACHE[key][1][days]
+        return dict(result,limit=limit,markets={m:result['markets'][m][:limit]})

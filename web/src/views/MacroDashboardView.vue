@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import api from '../api'
 import QuantSignals from '../components/QuantSignals.vue'
 
-const payload = ref<any>({ macro: [], futures: [], movers: [], global_assets: [], commodity_trends: {}, stock_activity: [], crypto_activity: [], errors: {}, notes: [] })
+const payload = ref<any>({})
 const loading = ref(false)
 const quantPanel = ref<InstanceType<typeof QuantSignals> | null>(null)
 const error = ref('')
@@ -11,66 +11,128 @@ const category = ref('全部')
 const commodityWindow = ref<'3d' | '7d' | '30d'>('7d')
 const globalGroup = ref('全部')
 const globalSort = ref('1d')
-let timer: ReturnType<typeof setInterval> | undefined
-let serial = 0
-
+const ascending = ref(false)
+const section = ref('pulse')
+const sections = [
+  ['pulse', '市场状态', '状态'], ['rates', '利率美元', '利率'], ['indices', '指数 ETF', '指数'],
+  ['activity', '成交情绪', '成交'], ['commodities', '商品期货', '期货'], ['leaders', '商品趋势', '趋势榜'],
+]
+const periods = [['1d', '当日'], ['3d', '3日'], ['7d', '7日'], ['30d', '30日']]
 const macroOrder = ['DFEDTARU', 'DGS2', 'DGS10', 'DFII10', 'T10YIE', 'DTWEXBGS']
 const futureOrder = ['CL', 'OIL', 'GC', 'SI', 'HG']
-const stockMarkets = ['CN', 'HK']
-const stockRows = computed<any[]>(() => stockMarkets.map(market => ({ market, ...((payload.value.stock_activity || []).find((r: any) => r.market === market) || {}) })))
-const macroRows = computed(() => macroOrder.map(id => (payload.value.macro || []).find((r: any) => r.id === id)).filter(Boolean))
-const futureRows = computed(() => futureOrder.map(id => (payload.value.futures || []).find((r: any) => r.id === id)).filter(Boolean))
+const stockRows = computed<any[]>(() => ['CN', 'HK'].map(market => ({ market, ...payload.value.stock_activity?.find((r: any) => r.market === market) })))
+const macroRows = computed(() => macroOrder.map(id => payload.value.macro?.find((r: any) => r.id === id)).filter(Boolean))
+const futureRows = computed(() => futureOrder.map(id => payload.value.futures?.find((r: any) => r.id === id)).filter(Boolean))
 const categories = computed(() => ['全部', ...new Set<string>((payload.value.movers || []).map((r: any) => r.category).filter(Boolean))])
 const movers = computed(() => (payload.value.movers || []).filter((r: any) => category.value === '全部' || r.category === category.value))
-const globalGroups = computed(() => ['全部', ...new Set<string>((payload.value.global_assets || []).map((r: any) => r.group))])
-const globalRows = computed(() => [...(payload.value.global_assets || [])].filter((r: any) => globalGroup.value === '全部' || r.group === globalGroup.value).sort((a: any, b: any) => (b.changes?.[globalSort.value] ?? -Infinity) - (a.changes?.[globalSort.value] ?? -Infinity)))
+const globalGroups = computed(() => ['全部', ...new Set<string>((payload.value.global_assets || []).map((r: any) => r.group).filter(Boolean))])
 const commodityTrendRows = computed(() => (payload.value.commodity_trends?.[commodityWindow.value] || []).slice(0, 20))
-const ten = computed(() => macroRows.value.find((r: any) => r.id === 'DGS10'))
-const two = computed(() => macroRows.value.find((r: any) => r.id === 'DGS2'))
-const curve = computed(() => ten.value && two.value ? Number(ten.value.value) - Number(two.value.value) : null)
+const sourceErrors = computed(() => Object.keys(payload.value.errors || {}))
+const globalRows = computed(() => (payload.value.global_assets || [])
+  .filter((r: any) => globalGroup.value === '全部' || r.group === globalGroup.value)
+  .sort((a: any, b: any) => {
+    const x = a.changes?.[globalSort.value], y = b.changes?.[globalSort.value]
+    if (stale(a) !== stale(b)) return stale(a) ? 1 : -1
+    if (!finite(x) || !finite(y)) return Number(finite(y)) - Number(finite(x))
+    return ascending.value ? Number(x) - Number(y) : Number(y) - Number(x)
+  }))
+const curve = computed(() => {
+  const ten = macroRows.value.find(r => r.id === 'DGS10')
+  const two = macroRows.value.find(r => r.id === 'DGS2')
+  if (!ten?.asof || ten.asof !== two?.asof || !finite(ten.value) || !finite(two.value)
+      || ten.unit !== '%' || two.unit !== '%' || stale(ten) || stale(two)) return null
+  return { value: Number(ten.value) - Number(two.value), day: ten.asof }
+})
+
+let timer: ReturnType<typeof setInterval> | undefined
+let serial = 0
+let lastCheck = 0
+let controller: AbortController | undefined
+const serverTime = ref(Date.now())
 
 async function fetchData() {
   const request = ++serial
+  controller?.abort()
+  controller = new AbortController()
   loading.value = true
-  error.value = ''
   try {
-    const response = await api.get('/macro/dashboard')
-    if (request === serial) payload.value = response.data
+    const response = await api.get('/macro/dashboard', { signal: controller.signal })
+    if (request !== serial) return
+    payload.value = response.data
+    error.value = ''
+    lastCheck = Date.now()
+    serverTime.value = finite(payload.value.asof) ? Number(payload.value.asof) * 1000 : lastCheck
+    if (!categories.value.includes(category.value)) category.value = '全部'
+    if (!globalGroups.value.includes(globalGroup.value)) globalGroup.value = '全部'
+    updateSection()
   } catch (e: any) {
-    if (request === serial) error.value = e?.response?.data?.detail || '宏观数据读取失败；旧快照不可视为最新行情'
+    if (request === serial) error.value = e?.response?.data?.detail || '宏观数据读取失败，请核对现有数据的观测日期。'
   } finally { if (request === serial) loading.value = false }
 }
-onMounted(() => { fetchData(); timer = setInterval(fetchData, 60000) })
-onUnmounted(() => { serial++; if (timer) clearInterval(timer) })
+
+function updateSection() {
+  const current = sections.filter(([id]) => (document.getElementById(id)?.getBoundingClientRect().top ?? Infinity) <= 72)
+  section.value = current[current.length - 1]?.[0] || 'pulse'
+  if (window.scrollY > 0 && window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 2) section.value = 'leaders'
+}
+function pollVisible() {
+  if (!document.hidden && !loading.value && Date.now() - lastCheck >= 55000) fetchData()
+}
+onMounted(() => {
+  fetchData()
+  timer = setInterval(pollVisible, 60000)
+  document.addEventListener('visibilitychange', pollVisible)
+  window.addEventListener('scroll', updateSection, { passive: true })
+})
+onUnmounted(() => {
+  serial++
+  controller?.abort()
+  if (timer) clearInterval(timer)
+  document.removeEventListener('visibilitychange', pollVisible)
+  window.removeEventListener('scroll', updateSection)
+})
 
 async function refreshPage() {
   await fetchData()
   quantPanel.value?.checkUpdates()
 }
+function sortBy(d: string) {
+  ascending.value = globalSort.value === d && !ascending.value
+  globalSort.value = d
+}
 
-function number(value: any, digits = 2): string {
-  const n = Number(value)
-  return value == null || !Number.isFinite(n) ? '—' : n.toLocaleString('en-US', { maximumFractionDigits: digits })
+function finite(v: unknown) {
+  return (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) && Number.isFinite(Number(v))
 }
-function signed(value: any, digits = 2): string {
-  const n = Number(value)
-  return value == null || !Number.isFinite(n) ? '—' : (n > 0 ? '+' : '') + n.toFixed(digits)
+function number(v: unknown, digits = 2) {
+  return finite(v) ? Number(v).toLocaleString('en-US', { maximumFractionDigits: digits }) : '—'
 }
-function status(asof: string, daily = false): string {
-  if (!asof) return '时间未知'
-  const hours = (Date.now() - new Date(asof).getTime()) / 3600000
-  if (!Number.isFinite(hours)) return '时间未知'
-  return hours > (daily ? 24 * 7 : 3) ? '已收盘 / 延迟' : '最新快照'
+function signed(v: unknown, suffix = '', digits = 2) {
+  if (!finite(v)) return '—'
+  const n = Number(v)
+  return (n > 0 ? '+' : '') + n.toFixed(digits) + suffix
 }
-function timeText(seconds: any): string { return seconds ? new Date(Number(seconds) * 1000).toLocaleString('zh-CN', { hour12: false }) : '尚无快照' }
-function asofText(value: string): string { return value ? value.replace('T', ' ').slice(0, 19) : '—' }
-function money(value: any, unit = 'USD'): string {
-  const n = Number(value)
-  if (!Number.isFinite(n)) return '—'
-  const label = unit === 'CNY' ? '人民币' : unit === 'HKD' ? '港元' : '美元'
-  return `${number(n / 1e8, 1)} 亿${label}`
+function direction(v: unknown) { return !finite(v) || Number(v) === 0 ? '' : Number(v) > 0 ? 'up' : 'down' }
+function stale(row: any) {
+  return Boolean(!row?.asof || row.stale || row.observation_stale || row.quality === 'stale'
+    || row.collection_quality === 'stale' || (row.expected_observation_date && row.asof < row.expected_observation_date))
 }
-function sentimentName(value: number): string {
+function delayed(r: any) {
+  const stamp = Date.parse(r.asof)
+  return stale(r) || !Number.isFinite(stamp) || stamp > serverTime.value + 300000 || serverTime.value - stamp > 7200000
+}
+function timeText(seconds: any) {
+  return finite(seconds) && Number(seconds) > 0 ? new Date(Number(seconds) * 1000).toLocaleString('zh-CN',
+    { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Shanghai' }) : '时间待确认'
+}
+function asofText(value: string) { return value ? value.replace('T', ' ').slice(0, 19) : '—' }
+function money(value: any, unit = 'USD') {
+  if (!finite(value)) return '—'
+  const label = unit === 'CNY' ? '人民币' : unit === 'HKD' ? '港元' : unit === 'USD' ? '美元' : unit
+  return number(Number(value) / 1e8, 1) + ' 亿' + label
+}
+function sentimentName(value: number) {
+  if (!finite(value)) return ''
   if (value < 25) return '极度恐惧'
   if (value < 45) return '恐惧'
   if (value <= 55) return '中性'
@@ -80,86 +142,330 @@ function sentimentName(value: number): string {
 </script>
 
 <template>
-  <section class="macro-page">
-    <div class="heading"><div><h2>宏观与大宗</h2><p>利率 · 美元 · 市场成交活跃度 · 商品异动</p></div><button @click="refreshPage" :disabled="loading">{{ loading ? '读取中…' : '刷新页面' }}</button></div>
-    <div v-if="error" class="error">{{ error }}</div>
-    <p class="disclaimer">日级指标使用各市场最近完整交易日。量化区支持后台检查更新，其余数据按各自发布频率更新；外盘期货快照可能延迟。</p>
-
-    <QuantSignals ref="quantPanel" :payload="payload.quant" @updated="fetchData" />
-    <div class="section-head"><h3>利率与美元</h3><span>FRED 日度发布 · 快照 {{ timeText(payload.macro_checked_at) }}</span></div>
-    <div class="card-grid">
-      <a v-for="r in macroRows" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">
-        <div class="card-top"><span>{{ r.name }}</span><span class="status">{{ status(r.asof, true) }}</span></div>
-        <strong>{{ number(r.value, r.id === 'DTWEXBGS' ? 2 : 3) }} <em>{{ r.unit }}</em></strong>
-        <div class="card-foot"><span :class="Number(r.change) >= 0 ? 'up' : 'down'">{{ signed(r.change, 3) }} {{ r.unit === '%' ? '百分点' : '点' }}</span><span>截至 {{ r.asof }}</span></div>
-      </a>
-      <div v-if="!macroRows.length" class="empty-card">宏观数据尚未取得，保留空状态，不显示猜测报价。</div>
-    </div>
-    <div class="context-line"><span>10Y－2Y 利差：<b>{{ signed(curve, 3) }} 个百分点</b></span><span>10Y 盈亏平衡通胀率＝名义 10Y－实际 10Y；并非未来 CPI 预测。</span><a href="https://www.cmegroup.com/fedwatch" target="_blank" rel="noopener noreferrer">CME FedWatch ↗</a></div>
-
-    <div class="section-head"><h3>全球方向性指数与 ETF</h3><span>日线收盘 · 快照 {{ timeText(payload.global_assets_checked_at) }}</span></div>
-    <div class="filter-row"><button v-for="g in globalGroups" :key="g" :class="{ active: globalGroup === g }" @click="globalGroup = g">{{ g }}</button><select v-model="globalSort" aria-label="ETF排序周期"><option value="1d">按当日涨跌排序</option><option value="3d">按3日排序</option><option value="7d">按7日排序</option><option value="30d">按30日排序</option></select></div>
-    <div class="table-scroll"><table><thead><tr><th>方向</th><th>标的</th><th>上市地 / 币种</th><th>类型</th><th>最新收盘</th><th>当日</th><th>3日</th><th>7日</th><th>30日</th><th>交易日</th></tr></thead><tbody>
-      <tr v-for="r in globalRows" :key="r.id"><td><strong>{{ r.name }}</strong></td><td><a :href="r.url" target="_blank" rel="noopener noreferrer">{{ r.symbol || r.id }} ↗</a></td><td>{{ r.listing_market || 'US' }} / {{ r.currency || 'USD' }}</td><td>{{ r.kind }}</td><td>{{ number(r.value, 3) }}</td><td v-for="d in ['1d', '3d', '7d', '30d']" :key="d" :class="r.changes?.[d] == null ? '' : Number(r.changes[d]) >= 0 ? 'up' : 'down'">{{ r.changes?.[d] == null ? '—' : signed(r.changes[d]) + '%' }}</td><td>{{ r.asof }}<small v-if="r.collection_quality === 'stale' || r.observation_stale"> · 数据待更新</small></td></tr>
-      <tr v-if="!globalRows.length"><td colspan="10" class="empty-row">指数与 ETF 日线尚未取得。</td></tr>
-    </tbody></table></div>
-    <p class="source-note">当日＝最近完整交易日相对前一交易日收盘涨跌，不是盘中实时涨幅；3/7/30日按自然日锚定。SOX 为指数，其余注明 ETF，国家/行业敞口不等于当地现货指数。A股与港股上市ETF使用本地日线；美股ETF为美元计价代理，受汇率和交易时段影响。均为未复权收盘价，不含分红收益；来源为新浪日线 / AkShare。</p>
-
-    <div class="section-head"><h3>A/H 股成交活跃度</h3><span>复用盘后 TG 榜单的原始行情覆盖池 · 每交易日更新</span></div>
-    <div class="card-grid">
-      <div v-for="r in stockRows" :key="r.market" class="metric-card">
-        <template v-if="r.day">
-          <div class="card-top"><span>{{ r.market === 'CN' ? 'A 股' : '港股' }}覆盖池成交额</span><span class="status">{{ r.day }}</span></div>
-          <strong>{{ money(r.amount, r.unit) }}</strong>
-          <div class="card-foot"><span>近 5 个记录日中位数：{{ r.baseline_5d ? money(r.baseline_5d, r.unit) : '积累中' }}</span><span :class="Number(r.vs_baseline_pct) >= 0 ? 'up' : 'down'">{{ r.vs_baseline_pct == null ? '' : signed(r.vs_baseline_pct, 1) + '%' }}</span></div>
-          <div class="mini-history">覆盖 {{ number(r.traded, 0) }} 只成交股票 · {{ asofText(r.asof) }}</div>
-        </template>
-        <template v-else><div class="card-top">{{ r.market === 'CN' ? 'A 股' : '港股' }}覆盖池成交额</div><div class="empty-detail">待下一次盘后榜单采集</div></template>
+  <div class="macro-page">
+    <header class="heading">
+      <h1>宏观与大宗</h1>
+      <div class="refresh">
+        <span>检查时间为北京时间</span>
+        <button @click="refreshPage" :disabled="loading">{{ loading ? '读取中…' : '刷新页面' }}</button>
       </div>
-    </div>
-    <p class="source-note">此处是 Trade_db 股票行情覆盖池的成交额求和，并非沪深港交易所公布的全市场官方成交额；A 股按人民币、港股按港元分别比较，不跨市场相加。若行情覆盖不足，当日不记入历史。</p>
-
-    <div class="section-head"><h3>加密市场成交与情绪</h3><span>成交额为滚动 24 小时 · 情绪为日度</span></div>
-    <div class="card-grid">
-      <a v-for="r in payload.crypto_activity || []" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">
-        <div class="card-top"><span>{{ r.name }}</span><span class="status" :class="{ delayed: Date.now() / 1000 - r.checked_at > (r.id === 'sentiment' ? 86400 : 10800) }">{{ timeText(r.checked_at) }}</span></div>
-        <strong v-if="r.id === 'sentiment'">{{ number(r.value, 0) }} <em>/ 100 · {{ sentimentName(Number(r.value)) }}</em></strong>
-        <strong v-else>{{ money(r.value) }}</strong>
-        <div class="card-foot"><span v-if="r.id === 'dex'">较前一 24h：{{ r.vs_previous_pct == null ? '—' : signed(r.vs_previous_pct, 1) + '%' }}</span><span v-else-if="r.id === 'sentiment'">昨日：{{ r.previous == null ? '—' : r.previous }}</span><span v-else>近 7 日基线：{{ r.baseline_7d ? money(r.baseline_7d) : '积累中' }}</span><span v-if="r.pairs">{{ r.pairs }} 个交易对</span></div>
+    </header>
+    <nav class="jump" aria-label="宏观页面导航">
+      <a v-for="[id, name, short] in sections" :key="id" :href="'#' + id" :aria-label="name" :aria-current="section === id ? 'location' : undefined">
+        <span>{{ name }}</span><span class="short">{{ short }}</span>
       </a>
-      <div v-if="!payload.crypto_activity?.length" class="empty-card">加密市场数据尚未取得；后台快照刷新后显示。</div>
-    </div>
-    <p class="source-note">CEX 仅统计币安活跃 USDT 现货交易对、USDT 本位永续合约的 quoteVolume，不代表全 CEX 或币安全市场，也不将现货与合约相加。DEX 为 DefiLlama 全链现货成交量，不含 DEX 永续。恐惧贪婪指数来自 <a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer">Alternative.me</a>，主要反映比特币市场情绪。币安历史基线从本功能上线后积累，避免与不同口径的旧数据比较。</p>
+    </nav>
+    <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="sourceErrors.length" class="error" role="status">{{ sourceErrors.join('、') }} 更新失败。保留上次成功记录，请核对观测日期。</p>
 
-    <div class="section-head"><h3>外盘商品期货</h3><span>精选报价 · 快照 {{ timeText(payload.futures_checked_at) }}</span></div>
-    <div class="card-grid futures">
-      <a v-for="r in futureRows" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">
-        <div class="card-top"><span>{{ r.name }}</span><span class="status" :class="{ delayed: status(r.asof) !== '最新快照' }">{{ status(r.asof) }}</span></div>
-        <strong>{{ number(r.value, 3) }} <em>{{ r.unit }}</em></strong>
-        <div class="card-foot"><span :class="Number(r.change_pct) >= 0 ? 'up' : 'down'">{{ signed(r.change_pct) }}%</span><span>{{ asofText(r.asof) }}</span></div>
-      </a>
-      <div v-if="!futureRows.length" class="empty-card">外盘报价尚未取得。</div>
-    </div>
-    <p class="source-note">外盘为新浪期货行情经 AkShare 获取的报价，并非交易所直连；WTI、Brent、COMEX 金银铜分别显示原始报价口径。周末或休市时会保留最后一笔并标为延迟。</p>
+    <section id="pulse" aria-label="市场状态">
+      <QuantSignals v-if="payload.quant || !error" ref="quantPanel" :payload="payload.quant" @updated="fetchData" />
+    </section>
+    <section id="rates">
+      <div class="section-head">
+        <h2>利率与美元</h2>
+        <span>FRED / 美联储 / 美国财政部 · 检查 {{ timeText(payload.macro_checked_at) }}</span>
+      </div>
+      <div class="card-grid">
+        <a v-for="r in macroRows" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">
+          <div class="card-top"><span>{{ r.name }}</span><span :class="{ delayed: stale(r) }">{{ stale(r) ? '待更新' : r.id }}</span></div>
+          <strong>{{ number(r.value, r.id === 'DTWEXBGS' ? 2 : 3) }} <em>{{ finite(r.value) ? r.unit : '' }}</em></strong>
+          <div class="card-foot">
+            <span v-if="stale(r) || r.eligible_for_daily_change === false">{{ r.expected_observation_date ? '应至 ' + r.expected_observation_date : '变化待确认' }}</span>
+            <span v-else :class="direction(r.change)">{{ signed(r.change, r.unit === '%' ? ' 个百分点' : ' 点', 3) }}</span>
+            <span>{{ r.asof ? '截至 ' + r.asof : '日期未知' }}</span>
+          </div>
+          <small v-if="!stale(r) && r.yield_windows && (r.yield_windows['7'] || r.yield_windows['30'])">
+            7 日 {{ signed(r.yield_windows['7']?.change_bp, ' bp', 0) }} · 30 日 {{ signed(r.yield_windows['30']?.change_bp, ' bp', 0) }}
+          </small>
+        </a>
+        <div v-if="!macroRows.length" class="empty-card">暂无可用宏观观测。</div>
+      </div>
+      <div class="context-line">
+        <span>10Y − 2Y 利差 <b>{{ curve ? signed(curve.value, ' 个百分点', 3) : '—' }}</b>
+          {{ curve ? ' · ' + curve.day : ' · 缺少同日有效观测' }}</span>
+        <span>10Y 盈亏平衡通胀率为名义收益率与实际收益率之差。</span>
+        <a href="https://www.cmegroup.com/fedwatch" target="_blank" rel="noopener noreferrer">CME FedWatch ↗</a>
+      </div>
+    </section>
 
-    <div class="section-head movers-head"><div><h3>国内商品异动</h3><span>复用 Trade_db 已保存的 CF 期货日线 · 最近记录 {{ payload.mover_date || '—' }}</span></div><select v-model="category" aria-label="筛选商品板块"><option v-for="c in categories" :key="c">{{ c }}</option></select></div>
-    <div class="table-scroll"><table><thead><tr><th>商品</th><th>板块</th><th>主力合约</th><th>记录价格</th><th>当日涨跌</th><th>来源</th></tr></thead><tbody>
-      <tr v-for="r in movers" :key="r.symbol"><td><strong>{{ r.name }}</strong></td><td>{{ r.category }}</td><td>{{ r.symbol }}</td><td>{{ number(r.price, 3) }}</td><td :class="Number(r.change_pct) >= 0 ? 'up' : 'down'">{{ signed(r.change_pct) }}%</td><td>{{ r.from_daily_monitor ? '大宗日报领涨' : '趋势池日线' }}</td></tr>
-      <tr v-if="!movers.length"><td colspan="6" class="empty-row">最近记录日暂无涨跌幅达到 1.5% 的商品，或日线尚未更新。</td></tr>
-    </tbody></table></div>
-    <p class="source-note">这是现有监控和趋势池的异动摘录，最多 20 条，不代表全市场排名；主力合约换月可能造成价格不连续。<router-link to="/trend">查看股票 Trend ↗</router-link></p>
-    <div class="section-head"><h3>商品趋势榜</h3><span>现有 CF 主力合约日线 · 最近 {{ payload.commodity_trend_date || '—' }}</span></div>
-    <div class="filter-row"><button v-for="d in (['3d', '7d', '30d'] as const)" :key="d" :class="{ active: commodityWindow === d }" @click="commodityWindow = d">{{ { '3d': '3天', '7d': '7天', '30d': '30天' }[d] }}</button></div>
-    <div class="table-scroll"><table><thead><tr><th>商品</th><th>板块</th><th>主力合约</th><th>最新日线价</th><th>周期涨跌</th><th>日期</th></tr></thead><tbody>
-      <tr v-for="r in commodityTrendRows" :key="r.symbol"><td><strong>{{ r.name }}</strong></td><td>{{ r.category }}</td><td>{{ r.symbol }}</td><td>{{ number(r.price, 3) }}</td><td :class="Number(r.change_pct) >= 0 ? 'up' : 'down'">{{ signed(r.change_pct) }}%</td><td>{{ r.date }}</td></tr>
-      <tr v-if="!commodityTrendRows.length"><td colspan="6" class="empty-row">本周期历史不足或日线尚未更新。</td></tr>
-    </tbody></table></div>
-    <p class="source-note">只展示上涨的主力合约，最多显示前 20 个；按日历天比较已存日线收盘，换月可能导致不连续，不能当作可直接交易的连续合约收益。</p>
-    <p v-if="Object.keys(payload.errors || {}).length" class="error">上游本轮更新失败：{{ Object.keys(payload.errors).join('、') }}。页面保留上次成功快照，请核对各项时间。</p>
-  </section>
+    <section id="indices">
+      <div class="section-head"><h2>全球方向性指数与 ETF</h2><span>日线收盘 · 检查 {{ timeText(payload.global_assets_checked_at) }}</span></div>
+      <div class="filter-row">
+        <button v-for="g in globalGroups" :key="g" :aria-pressed="globalGroup === g" @click="globalGroup = g">{{ g }}</button>
+        <select v-model="globalSort" aria-label="ETF 排序周期" @change="ascending = false">
+          <option v-for="[period, label] in periods" :key="period" :value="period">按{{ label }}涨跌排序</option>
+        </select>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="指数和 ETF 涨跌幅">
+        <table>
+          <thead><tr>
+            <th>方向</th><th>标的</th><th>最新收盘</th>
+            <th v-for="[d,label] in periods" :key="d" :aria-sort="globalSort === d ? ascending ? 'ascending' : 'descending' : 'none'">
+              <button class="sort" @click="sortBy(d)">{{ label }} {{ globalSort === d ? ascending ? '↑' : '↓' : '↕' }}</button>
+            </th>
+            <th>交易日</th><th>上市地 / 币种</th><th>类型</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="r in globalRows" :key="r.id" :class="{ lagged: stale(r) }">
+              <td><strong>{{ r.name }}</strong><small v-if="stale(r)"> 待更新</small></td>
+              <td><a :href="r.url" target="_blank" rel="noopener noreferrer">{{ r.symbol || r.id }} ↗</a></td>
+              <td>{{ number(r.value, 3) }}</td>
+              <td v-for="[d] in periods" :key="d" :class="[stale(r) ? '' : direction(r.changes?.[d]), { sorted: d === globalSort }]">{{ signed(r.changes?.[d], '%') }}</td>
+              <td>{{ r.asof || '—' }}</td><td>{{ r.listing_market || '—' }} / {{ r.currency || '—' }}</td><td>{{ r.kind }}</td>
+            </tr>
+            <tr v-if="!globalRows.length"><td colspan="10" class="empty-row">该组暂无指数与 ETF 日线。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <details class="source-note">
+        <summary>交易日与收益口径 · 延迟品种排在末尾</summary>
+        <p>当日涨跌比较最近两次可用收盘价，3 / 7 / 30 日按自然日回溯。各市场交易时间和币种不同，跨市场 ETF 还受汇率与跟踪误差影响。采用未复权收盘价，不含分红。来源包括新浪、AkShare 和腾讯日线。</p>
+      </details>
+    </section>
+
+    <section id="activity">
+      <div class="section-head"><h2>A/H 股成交活跃度</h2><span>股票行情覆盖池 · 每个交易日收盘后更新</span></div>
+      <div class="card-grid">
+        <div v-for="r in stockRows" :key="r.market" class="metric-card">
+          <div class="card-top"><span>{{ r.market === 'CN' ? 'A 股' : '港股' }}覆盖池成交额</span><span>{{ r.day }}</span></div>
+          <template v-if="r.day">
+            <strong>{{ money(r.amount, r.unit) }}</strong>
+            <div class="card-foot">
+              <span>近 5 个记录日中位数 {{ r.baseline_5d ? money(r.baseline_5d, r.unit) : '积累中' }}</span>
+              <span :class="direction(r.vs_baseline_pct)">{{ signed(r.vs_baseline_pct, '%', 1) }}</span>
+            </div>
+            <div class="mini-history">覆盖 {{ number(r.traded, 0) }} 只成交股票 · {{ asofText(r.asof) }}</div>
+          </template>
+          <p v-else>等待盘后采集</p>
+        </div>
+      </div>
+      <details class="source-note">
+        <summary>覆盖池口径</summary>
+        <p>数据取自盘后 TG 榜单的原始行情覆盖池，与交易所全市场统计范围不同。两地分别比较，行情覆盖不足时跳过该日。</p>
+      </details>
+      <div class="section-head"><h2>加密市场成交与情绪</h2><span>成交额滚动 24 小时 · 情绪按日更新</span></div>
+      <div class="card-grid">
+        <a v-for="r in payload.crypto_activity || []" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">
+          <div class="card-top">
+            <span>{{ r.name }}</span>
+            <span v-if="!r.checked_at || serverTime / 1000 - r.checked_at > (r.id === 'sentiment' ? 86400 : 10800)" class="delayed">待更新 · {{ timeText(r.checked_at) }}</span>
+            <span v-else>{{ timeText(r.checked_at) }}</span>
+          </div>
+          <strong v-if="r.id === 'sentiment'">{{ number(r.value, 0) }} <em v-if="finite(r.value)">/ 100 · {{ sentimentName(r.value) }}</em></strong>
+          <strong v-else>{{ money(r.value) }}</strong>
+          <div class="card-foot">
+            <span v-if="r.id === 'dex'">较前一 24h {{ signed(r.vs_previous_pct, '%', 1) }}</span>
+            <span v-else-if="r.id === 'sentiment'">昨日 {{ r.previous ?? '—' }}</span>
+            <span v-else>近 7 日基线 {{ r.baseline_7d ? money(r.baseline_7d) : '积累中' }}</span>
+            <span v-if="r.pairs">{{ r.pairs }} 个交易对</span>
+          </div>
+        </a>
+        <div v-if="!payload.crypto_activity?.length" class="empty-card">等待加密市场数据。</div>
+      </div>
+      <details class="source-note">
+        <summary>成交额与情绪来源</summary>
+        <p>CEX 仅统计币安活跃 USDT 现货与 USDT 本位永续合约的计价币成交额，两者单列。DEX 采用 DefiLlama 全链现货成交额，不含永续。<a href="https://alternative.me/crypto/fear-and-greed-index/" target="_blank" rel="noopener noreferrer">Alternative.me</a> 的恐惧贪婪指数主要反映比特币市场情绪。</p>
+      </details>
+    </section>
+
+    <section id="commodities">
+      <div class="section-head"><h2>外盘商品期货</h2><span>检查 {{ timeText(payload.futures_checked_at) }} · 报价可能延迟</span></div>
+      <div class="card-grid">
+        <a v-for="r in futureRows" :key="r.id" class="metric-card" :href="r.url" target="_blank" rel="noopener noreferrer">
+          <div class="card-top"><span>{{ r.name }}</span><span :class="{ delayed: delayed(r) }">{{ delayed(r) ? '已收盘 / 延迟' : r.id }}</span></div>
+          <strong>{{ number(r.value, 3) }} <em>{{ r.unit }}</em></strong>
+          <div class="card-foot">
+            <span v-if="delayed(r) || r.eligible_for_daily_change === false">变化待确认</span>
+            <span v-else :class="direction(r.change_pct)">{{ signed(r.change_pct, '%') }}</span>
+            <span>{{ asofText(r.asof) }}</span>
+          </div>
+        </a>
+        <div v-if="!futureRows.length" class="empty-card">暂无可用外盘报价。</div>
+      </div>
+      <details class="source-note">
+        <summary>报价与延迟说明</summary>
+        <p>WTI、Brent、COMEX 金银铜采用供应商滚动报价。报价超过两小时或时间未知时只保留最后价格与观测时间。</p>
+      </details>
+      <div class="section-head movers-head">
+        <div><h2>国内商品异动</h2><span>主力合约开盘至收盘涨跌 · 记录日 {{ payload.mover_date || '—' }}</span></div>
+        <select v-model="category" aria-label="筛选商品板块"><option v-for="c in categories" :key="c">{{ c }}</option></select>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="国内商品异动">
+        <table>
+          <thead><tr><th>商品</th><th>板块</th><th>主力合约</th><th>记录价格</th><th>当日涨跌</th><th>来源</th></tr></thead>
+          <tbody>
+            <tr v-for="r in movers" :key="r.symbol">
+              <td><strong>{{ r.name }}</strong></td><td>{{ r.category }}</td><td>{{ r.symbol }}</td><td>{{ number(r.price, 3) }}</td>
+              <td :class="direction(r.change_pct)">{{ signed(r.change_pct, '%') }}</td><td>{{ r.from_daily_monitor ? '大宗日报' : '趋势池日线' }}</td>
+            </tr>
+            <tr v-if="!movers.length"><td colspan="6" class="empty-row">暂无涨跌幅达到 1.5% 的记录，或日线尚未更新。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="source-note">按现有覆盖池筛选，最多 20 条。<router-link to="/trend">查看股票 Trend ↗</router-link></p>
+    </section>
+
+    <section id="leaders">
+      <div class="section-head"><h2>商品趋势榜</h2><span>主力合约日线 · 记录日 {{ payload.commodity_trend_date || '—' }}</span></div>
+      <div class="filter-row">
+        <button v-for="d in (['3d', '7d', '30d'] as const)" :key="d" :aria-pressed="commodityWindow === d" @click="commodityWindow = d">{{ { '3d': '3天', '7d': '7天', '30d': '30天' }[d] }}</button>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="商品趋势榜">
+        <table>
+          <thead><tr><th>商品</th><th>板块</th><th>主力合约</th><th>最新日线价</th><th>周期涨跌</th><th>日期</th></tr></thead>
+          <tbody>
+            <tr v-for="r in commodityTrendRows" :key="r.symbol">
+              <td><strong>{{ r.name }}</strong></td><td>{{ r.category }}</td><td>{{ r.symbol }}</td><td>{{ number(r.price, 3) }}</td>
+              <td :class="direction(r.change_pct)">{{ signed(r.change_pct, '%') }}</td><td>{{ r.date }}</td>
+            </tr>
+            <tr v-if="!commodityTrendRows.length"><td colspan="6" class="empty-row">本周期缺少可用日线或暂无上涨品种。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="source-note">仅列出涨幅为正的前 20 个主力合约，按自然日比较归档收盘价。换月可能造成价格跳变，涨幅不能等同于实际持仓收益。</p>
+    </section>
+  </div>
 </template>
 
 <style scoped>
-.macro-page{max-width:1540px;color:var(--text)}.heading,.section-head,.card-top,.card-foot,.context-line{display:flex;align-items:center;justify-content:space-between;gap:12px}.heading{margin-bottom:20px}.heading h2{font-size:26px;margin:0 0 6px}.heading p{color:#747a71;font-size:13px;margin:0}.heading button,.movers-head select{border:1px solid #d8ded5;border-radius:7px;padding:8px 12px;background:white;font:inherit;font-size:13px;cursor:pointer}.heading button:disabled{opacity:.5}.disclaimer{background:#f4f5ee;border-left:3px solid #7c9a79;border-radius:5px;padding:11px 14px;color:#687269;font-size:12px;line-height:1.7;margin:0 0 28px}.section-head{margin:25px 0 12px}.section-head h3{font-size:18px;margin:0}.section-head span{font-size:12px;color:#7a817a}.card-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.metric-card,.empty-card{display:block;border:1px solid #e1e5dc;border-radius:10px;background:#fff;padding:16px;color:inherit;text-decoration:none;min-height:132px}.metric-card:hover{border-color:#91aa94;box-shadow:0 3px 13px #1b3b2310}.card-top{align-items:flex-start;font-size:13px;color:#59665a;min-height:33px}.status{font-size:10px;color:#5d8467;white-space:nowrap}.status.delayed{color:#a17a40}.metric-card strong{display:block;font-size:24px;margin:9px 0 14px;letter-spacing:-.03em}.metric-card em{font-size:11px;font-style:normal;color:#80897f;font-weight:400;letter-spacing:0}.card-foot{font-size:11px;color:#8b9188}.up{color:#18805a!important}.down{color:#b44945!important}.empty-card{font-size:13px;color:#8b9188;display:flex;align-items:center}.context-line{justify-content:flex-start;flex-wrap:wrap;background:#f7f8f4;padding:12px 14px;border-radius:7px;font-size:12px;color:#687268;margin-top:14px}.context-line b{color:#253b2d}.context-line a,.source-note a{color:#245a3b;text-decoration:none}.source-note{font-size:12px;line-height:1.7;color:#818780;margin:12px 0 25px}.movers-head{align-items:end}.movers-head span{display:block;margin-top:5px}.table-scroll{overflow-x:auto;border:1px solid #e1e5dc;border-radius:9px}table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap}th{text-align:left;color:#727d70;background:#f4f6f1;font-weight:500;padding:12px}td{border-top:1px solid #ebeee9;padding:13px}td strong{font-weight:600}.empty-row{text-align:center;padding:35px;color:#92978f}.error{margin:12px 0;padding:11px 14px;background:#fff0ee;color:#ae423b;border-radius:6px;font-size:12px}@media(max-width:700px){.heading h2{font-size:22px}.card-grid{grid-template-columns:repeat(auto-fit,minmax(165px,1fr))}.metric-card{padding:13px}.metric-card strong{font-size:20px}.section-head{align-items:flex-start;flex-direction:column}.context-line{align-items:flex-start;flex-direction:column}}
-.mini-history{margin-top:12px;font-size:11px;color:#8b9188}.empty-detail{margin-top:25px;font-size:13px;color:#8b9188}.filter-row{display:flex;gap:7px;margin:10px 0 13px}.filter-row button{border:1px solid #d8ded5;border-radius:7px;padding:6px 10px;background:white;font:inherit;font-size:12px;cursor:pointer}.filter-row button.active{background:#253b2d;color:white}.table-scroll a{color:#245a3b;text-decoration:none}
+.macro-page { color: var(--text); }
+.heading, .refresh, .section-head, .card-top, .card-foot, .context-line, .filter-row, .jump {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.heading h1 { font-size: 24px; letter-spacing: -.4px; font-weight: 670; }
+.refresh, .section-head span, .source-note, .context-line, .mini-history, .metric-card p {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.refresh button, select, .filter-row button {
+  background: white;
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  cursor: pointer;
+  padding: 7px 12px;
+  font: inherit;
+  font-size: 13px;
+}
+.refresh button:disabled { opacity: .5; cursor: wait; }
+.refresh button:not(:disabled):hover, .filter-row button:hover { border-color: var(--accent); }
+.jump {
+  background: var(--bg);
+  overflow-x: auto;
+  justify-content: flex-start;
+  gap: clamp(15px, 2vw, 32px);
+  margin: 8px 0 18px;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  scrollbar-width: thin;
+}
+.jump a { font-size: 13px; color: var(--text-secondary); padding: 11px 0; white-space: nowrap; }
+.jump .short { display: none; }
+.jump a:hover, .jump a[aria-current] { color: var(--accent); }
+.jump a[aria-current] { box-shadow: inset 0 -2px var(--accent); font-weight: 600; }
+section { scroll-margin-top: 56px; min-width: 0; }
+#pulse :deep(.quant) { margin: 0; border-color: var(--border); border-radius: 10px; }
+#pulse :deep(.q-head h3) { margin: 0; font-size: 18px; }
+#pulse :deep(.eyebrow) { display: none; }
+#pulse :deep(.briefs) { background: var(--bg-hover); margin: 16px 0 12px; }
+#pulse :deep(.market-header), #pulse :deep(.market-row small), #pulse :deep(.briefs small), #pulse :deep(.status-line) { color: var(--text-secondary); }
+.section-head { margin: 32px 0 12px; flex-wrap: wrap; }
+.section-head h2 { font-size: 18px; font-weight: 640; }
+.movers-head span { display: block; margin-top: 4px; }
+.card-grid {
+  background: var(--border);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1px;
+}
+.metric-card, .empty-card {
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 15px;
+  color: var(--text);
+  background: white;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.empty-card { padding: 24px; text-align: center; color: var(--text-secondary); }
+a.metric-card:hover { background: #f6f9f6; }
+a.metric-card:focus-visible { outline-offset: -3px; }
+.card-top, .card-foot { gap: 5px; font-size: 12px; color: var(--text-secondary); flex-wrap: wrap; }
+.card-top span:first-child { font-weight: 550; font-size: 13px; color: var(--text); }
+.card-top span + span { font-size: 11px; }
+.card-foot { margin-top: auto; }
+.metric-card strong { font-size: clamp(19px, 1.5vw, 24px); letter-spacing: -.45px; font-weight: 610; }
+.metric-card em { font-size: 12px; font-style: normal; font-weight: 400; color: var(--text-secondary); }
+.context-line { flex-wrap: wrap; margin-top: 12px; gap: 6px 14px; justify-content: flex-start; }
+.context-line b { color: var(--text); }
+.context-line a { margin-left: auto; }
+.source-note { margin: 10px 0; line-height: 1.7; }
+.source-note summary { cursor: pointer; width: fit-content; }
+.source-note p { max-width: 90ch; margin: 5px 0; }
+.filter-row { flex-wrap: wrap; gap: 6px; justify-content: flex-start; margin-bottom: 12px; }
+.filter-row button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: white; }
+.filter-row select { margin-left: auto; }
+.table-scroll { overflow: auto; max-height: min(68vh, 680px); border: 1px solid var(--border); border-radius: 9px; background: white; }
+table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; white-space: nowrap; text-align: right; }
+th, td { padding: 10px 12px; }
+th { color: var(--text-secondary); background: #f2f5f1; font-weight: 540; position: sticky; top: 0; z-index: 2; }
+td { border-top: 1px solid #ebefeb; background: white; }
+tr:hover td { background: var(--bg-hover); }
+th:first-child, td:first-child { position: sticky; left: 0; text-align: left; }
+th:first-child { z-index: 3; }
+td:first-child { z-index: 1; }
+th:nth-child(2), td:nth-child(2) { text-align: left; }
+td strong { font-weight: 560; }
+td.sorted { background: #f7faf7; font-weight: 550; }
+.sort { color: inherit; font: inherit; }
+th[aria-sort=ascending], th[aria-sort=descending] { color: var(--accent); background: #e6efe7; }
+.lagged { color: var(--text-secondary); }
+.lagged small, .delayed { color: #925a15; }
+.up { color: var(--green); }
+.down { color: var(--red); }
+td.empty-row { position: static; text-align: center; padding: 32px; color: var(--text-secondary); white-space: normal; }
+.error { margin: 12px 0; padding: 10px 14px; background: #fbf2e1; color: #874c17; border-radius: 7px; font-size: 13px; }
+@media (min-width: 1100px) {
+  #pulse :deep(.market-row), #pulse :deep(.market-header) { grid-template-columns: 1.45fr .65fr 1.1fr 1.5fr 1.4fr 1fr; }
+  #pulse :deep(.market-row) { padding-block: 10px; }
+  #pulse :deep(.identity) { grid-template-columns: auto 1fr; gap: 3px 8px; align-items: baseline; }
+  #pulse :deep(.identity > span) { text-align: right; }
+}
+@media (max-width: 1200px) {
+  .metric-card { flex-basis: 32%; }
+  #activity .metric-card { flex-basis: 49%; }
+}
+@media (max-width: 700px) {
+  .heading h1 { font-size: 21px; }
+  .refresh span { display: none; }
+  .jump { gap: 18px; }
+  .section-head { margin-top: 24px; gap: 4px 12px; }
+  .section-head h2 { font-size: 17px; }
+  .metric-card { flex-basis: 49%; padding: 11px; gap: 6px; }
+  .metric-card strong { font-size: 18px; }
+  .card-top, .card-foot, .mini-history { font-size: 11px; gap: 3px; }
+  .card-top span:first-child { width: 100%; }
+  .context-line { align-items: flex-start; flex-direction: column; }
+  .context-line a { margin-left: 0; }
+  .filter-row button, .filter-row select { font-size: 12px; padding: 7px 9px; }
+  th:first-child, td:first-child { max-width: 130px; white-space: normal; }
+  th, td { padding-inline: 10px; }
+}
+@media (max-width: 500px) {
+  .jump { gap: 4px; justify-content: space-between; }
+  .jump a { min-width: 36px; text-align: center; }
+  .jump a span:first-child { display: none; }
+  .jump .short { display: inline; }
+}
 </style>

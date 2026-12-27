@@ -9,6 +9,7 @@ from sqlmodel import select
 from typing import List, Dict, Tuple, Optional
 
 from core.db import get_ledger_session
+from modules.market_sessions import us_ticker
 from domain.ledger.analytics import TrendSeedPool, DailyRank, TrendDailyBar
 # ChromaDB 已禁用，新闻查询跳过
 # from modules.monitor.news_intel import summarize_symbol_news
@@ -254,8 +255,9 @@ class TrendService:
             .where(TrendDailyBar.market == market)
             .where(TrendDailyBar.symbol == symbol)
             .order_by(TrendDailyBar.date.desc())
+            .limit(sample_n)
         )
-        rows = list(session.exec(stmt).all())[:sample_n]
+        rows = list(session.exec(stmt).all())
         hist = [float(r.close) for r in rows if r.close and float(r.close) > 0]
         if len(hist) < 5:
             return False
@@ -314,7 +316,7 @@ class TrendService:
     def _normalize_symbol_for_history(symbol: str, market: str) -> str:
         sym = str(symbol or "").strip()
         if market == "US" and "." in sym:
-            sym = sym.split(".")[-1].strip()
+            sym = us_ticker(sym)
         return sym
 
     @staticmethod
@@ -411,7 +413,7 @@ class TrendService:
         """
         if not items:
             return 0
-        cutoff = dt.date.today() - dt.timedelta(days=180)
+        cutoff = dt.date.today() - dt.timedelta(days=230)
         saved = 0
         try:
             with get_ledger_session() as session:
@@ -616,13 +618,35 @@ class TrendService:
             logger.error(f"Failed to add to TrendSeedPool: {e}")
 
     @staticmethod
-    def save_daily_bars(market: str, items: List[Dict], source: str = ""):
+    def _us_eod_quotes(symbols, now, archive, getter=None):
+        """One request per 100 unique tickers, strictly outside the SQLite transaction."""
+        from modules.ingestion.tencent_quote import fetch_quotes
+        from modules.market_sessions import verified_us_quote, archive_trading_day, us_last_completed
+        expected = archive_trading_day('US', archive)
+        if not expected or expected != us_last_completed(now):
+            return {}
+        keys = {s: us_ticker(s) for s in symbols if s}
+        get = getter or fetch_quotes
+        unique = sorted(set(keys.values()))
+        raw = get(unique, 'US')
+        missing = [s for s in unique if s not in raw]
+        if missing:
+            raw.update(get(missing, 'US'))
+        output = {}
+        for symbol, ticker in keys.items():
+            q = verified_us_quote(raw.get(ticker), now, expected)
+            if q and us_ticker(q.get("symbol")) == ticker:
+                output[symbol] = q
+        return output
+
+    @staticmethod
+    def save_daily_bars(market: str, items: List[Dict], source: str = "", *, us_quotes=None):
         """
-        保存趋势标的的每日行情快照（滚动保留 180 天）。
+        保存趋势标的的每日行情快照（滚动保留 230 天）。
         items: [{"symbol","name","price","pct_chg","amount","turnover_rate","open","high","low"}]
         """
         today = dt.date.today()
-        cutoff = today - dt.timedelta(days=180)
+        cutoff = today - dt.timedelta(days=230)
 
         try:
             if source not in TrendService.EOD_SOURCES:
@@ -633,6 +657,16 @@ class TrendService:
                     len(items),
                 )
                 return
+            saved = 0
+            if market == "US":
+                from modules.market_sessions import NY, verified_us_quote, archive_trading_day
+                now = dt.datetime.now(NY)
+                expected = archive_trading_day(market, today)
+                if not expected:
+                    return 0
+                if us_quotes is None:
+                    us_quotes = TrendService._us_eod_quotes(
+                        [item.get("symbol") for item in items], now, today)
             with get_ledger_session() as session:
                 for item in items:
                     sym = str(item.get("symbol", "")).strip()
@@ -654,18 +688,17 @@ class TrendService:
                     amount = float(item.get("amount", 0) or 0)
                     turnover_rate = float(item.get("turnover_rate", 0) or 0)
 
-                    # US 优先用可信实时源覆盖（防止口径偏差）
                     if market == "US":
-                        trusted = TrendService._pick_trusted_quote(sym, market)
-                        if not trusted:
-                            # Do not archive an intraday or undated fallback as a completed close.
+                        trusted = verified_us_quote(us_quotes.get(sym), now, expected)
+                        if not trusted or us_ticker(trusted.get("symbol")) != us_ticker(sym):
                             continue
-                        if trusted and float(trusted.get("price", 0) or 0) > 0:
-                            close = float(trusted.get("price"))
-                            pct = float(trusted.get("pct_chg", pct) or pct)
-                            if open_price <= 0:
-                                den = 1 + pct / 100.0
-                                open_price = close / den if den > 0 else close
+                        close = float(trusted["price"])
+                        pct = float(trusted.get("pct_chg") or 0)
+                        open_price = trusted.get("open") or close
+                        high = trusted.get("high") or close
+                        low = trusted.get("day_low") or close
+                        amount = trusted.get('amount') or 0
+                        turnover_rate = trusted.get('turnover_rate') or 0
 
                     # 价格异常保护（港/美）
                     if TrendService._is_anomalous_close(session, market, sym, close, pct):
@@ -697,13 +730,16 @@ class TrendService:
                             catalyst_tags=str(item.get("catalyst_tags", "") or ""),
                         )
                         session.add(bar)
+                        saved += 1
 
                 old_stmt = select(TrendDailyBar).where(TrendDailyBar.date < cutoff)
                 for row in session.exec(old_stmt).all():
                     session.delete(row)
-            logger.info(f"TrendDailyBar: saved {len(items)} items for {market}, source={source}")
+            logger.info(f"TrendDailyBar: saved {saved} items for {market}, source={source}")
+            return saved
         except Exception as e:
             logger.error(f"Failed to save TrendDailyBar for {market}: {e}")
+            return 0
 
     @staticmethod
     def refresh_pool_daily_bars(
@@ -717,8 +753,11 @@ class TrendService:
         每日补齐趋势池标的的快照价格（按市场批量拉取实时行情）。
         目标：即使标的不在当日热榜，也能持续更新 trend 价格序列。
         """
-        from modules.ingestion.data_factory import data_manager
+        from modules.market_sessions import archive_trading_day
         today = dt.date.today()
+        markets = [m for m in markets if archive_trading_day(m, today)]
+        if not markets:
+            return {}
         cutoff = today - dt.timedelta(days=lookback_days)
         summary: Dict[str, Dict[str, int]] = {}
 
@@ -744,25 +783,29 @@ class TrendService:
 
             symbols = list(sym_map.keys())
             payloads: List[Dict] = []
-            us_interval = float(os.getenv("TREND_US_QUOTE_INTERVAL_SEC", "1.1") or 1.1)
+            us_quotes = None
+            if market == "US":
+                from modules.market_sessions import NY
+                us_quotes = TrendService._us_eod_quotes(symbols, dt.datetime.now(NY), today)
 
             def _fetch(sym: str):
-                # Finnhub 免费额度通常较低，US 走限速串行可显著降低 429 丢数。
-                if market == "US" and us_interval > 0:
-                    time.sleep(us_interval)
-                quote = TrendService._pick_trusted_quote(sym, market)
+                quote = us_quotes.get(sym) if us_quotes is not None else TrendService._pick_trusted_quote(sym, market)
                 if not quote:
                     return None
                 price = float(quote.get("price", 0) or 0)
                 if price <= 0:
                     return None
+                if market in ('CN','HK','US'):
+                    stamp = str(quote.get('timestamp') or quote.get('observed_at') or '')[:10].replace('/','-')
+                    if stamp != str(archive_trading_day(market, today)):
+                        return None
                 return {
                     "symbol": sym,
                     "name": sym_map.get(sym, ""),
                     "price": price,
                     "pct_chg": float(quote.get("pct_chg", 0) or 0),
-                    "amount": 0.0,
-                    "turnover_rate": 0.0,
+                    "amount": float(quote.get("amount") or 0) if quote.get("provider") == "Tencent" else 0.0,
+                    "turnover_rate": float(quote.get("turnover_rate") or 0),
                 }
 
             max_workers = min(16, len(symbols))
@@ -785,13 +828,14 @@ class TrendService:
                 except concurrent.futures.TimeoutError:
                     logger.warning("Trend pool refresh timeout for market=%s, use partial results.", market)
 
+            saved = 0
             if payloads:
-                TrendService.save_daily_bars(market, payloads, source=source)
+                saved = TrendService.save_daily_bars(market, payloads, source=source, us_quotes=us_quotes) or 0
 
             summary[market] = {
                 "candidates": len(symbols),
                 "quoted": len(payloads),
-                "saved": len(payloads),
+                "saved": saved,
                 "backfill_targets": 0,
                 "backfill_saved_rows": 0,
             }
@@ -839,7 +883,7 @@ class TrendCalculator:
         sym = str(symbol or "").strip()
         if market == "US" and "." in sym:
             # 例如 105.NVDA -> NVDA
-            sym = sym.split(".")[-1].strip()
+            sym = us_ticker(sym)
         if market == "US":
             sym = sym.upper()
         return sym
@@ -1381,7 +1425,7 @@ class TrendCalculator:
                         if pct < float(os.getenv("TREND_SECONDARY_US_PCT_MIN", "4.0") or 4.0):
                             continue
                         try:
-                            m = get_us_market_metrics(sym.split(".")[-1].strip())
+                            m = get_us_market_metrics(us_ticker(sym))
                             cap = float((m or {}).get("market_cap_musd", 0) or 0)
                             floor = float(os.getenv("US_HARD_MCAP_MUSD_MIN", "1000") or 1000)
                             if cap > 0 and cap < floor:
@@ -1416,7 +1460,7 @@ class TrendCalculator:
             return 0.0
 
     @staticmethod
-    def calculate_trend(days: int = 7, topn_override: Optional[int] = None) -> Dict[str, List[Dict]]:
+    def calculate_trend(days: int = 7, topn_override: Optional[int] = None, only_market: str = "") -> Dict[str, List[Dict]]:
         """
         计算各市场趋势榜单
         """
@@ -1463,6 +1507,8 @@ class TrendCalculator:
                 
         items = list(grouped.values())
         items = TrendCalculator._augment_with_secondary_candidates(items, days)
+        if only_market:
+            items = [item for item in items if item.get("market")==only_market]
         # 候选池限额：避免极端数据膨胀导致内存峰值
         if TrendService.TREND_MAX_SYMBOLS_PER_MARKET > 0:
             by_market = defaultdict(list)
@@ -1523,7 +1569,7 @@ class TrendCalculator:
                         item["trend_score"] = 0.0
                         item["mcap_mult"] = 1.0
                         return item
-                    metrics = get_us_market_metrics(str(item.get("symbol", "")).split(".")[-1].strip())
+                    metrics = get_us_market_metrics(us_ticker(item.get("symbol")))
                     cap_musd = float((metrics or {}).get("market_cap_musd", 0) or 0)
                     if cap_musd >= 300000:   # ≥3000亿美元
                         mcap_mult = 1.2
