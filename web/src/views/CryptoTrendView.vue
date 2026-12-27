@@ -227,14 +227,18 @@ button.active{background:var(--accent);color:white}
 .table-scroll{background:white;border-color:var(--border)}
 table{font-variant-numeric:tabular-nums}
 th{color:var(--text-secondary);background:var(--bg-hover)}
-td:nth-child(2),th:nth-child(2){position:sticky;left:0;max-width:210px;white-space:normal;overflow-wrap:anywhere}
+td:nth-child(2),th:nth-child(2){position:sticky;left:0;min-width:158px;width:174px;max-width:210px;white-space:normal;overflow-wrap:anywhere}
+th:nth-child(2){white-space:nowrap}
+td:nth-child(2) code{white-space:nowrap;overflow-wrap:normal;max-width:148px;user-select:all}
+td.story{overflow-wrap:anywhere}
+td:not(:nth-child(2)):not(.story) small{white-space:normal;max-width:145px;line-height:1.45}
 td:nth-child(2){background:white}
 td.story{min-width:220px}
 tbody tr:hover td{background:var(--bg)}
 @media(max-width:700px){
 .intro h2{font-size:21px}.intro span{order:3;flex-basis:100%}
 .filters input{width:170px}.summary span:last-child{margin-left:0}
-td:nth-child(2),th:nth-child(2){max-width:122px;min-width:94px}
+td:nth-child(2),th:nth-child(2){width:126px;max-width:126px;min-width:118px}
 td:nth-child(2) code{max-width:102px}td.story{min-width:175px}
 }
 </style>
