@@ -1,0 +1,345 @@
+"""Completed-session slow trends. Only the scheduled job performs network I/O."""
+import json
+import math
+import re
+import sqlite3
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from statistics import median
+from zoneinfo import ZoneInfo
+
+import requests
+
+from modules.ingestion.tencent_quote import fetch_quotes, quote_code
+from modules.market_sessions import us_last_completed, us_is_session, us_close_at, HK_HALF_DAYS
+from scripts.agent_market_calendar import closed_reason
+
+BJT = ZoneInfo("Asia/Shanghai")
+TIERS = {"CN": (3000,800,200,100), "HK": (3000,800,200,100), "US": (2000,500,100,30)}
+FLOORS = ((4,10),(7,15),(10,20),(12,25))
+
+
+# HKEX SEHK CT/077/2026 and SSE 20261224_10842072.
+HOLIDAY_2027 = {
+    'HK': set('01-01 02-08 02-09 03-26 03-29 04-05 05-13 06-09 07-01 09-16 10-01 10-08 12-27'.split()),
+    'CN': set('01-01 02-05 02-08 02-09 02-10 02-11 02-12 04-05 05-03 05-04 05-05 06-09 09-15 10-01 10-04 10-05 10-06 10-07'.split()),
+}
+HALF = HK_HALF_DAYS | {date(2027,2,5),date(2027,12,24),date(2027,12,31)}
+
+
+def trading(m,d):
+    if m=='US':
+        return us_is_session(d)
+    if d.year==2027:
+        return d.weekday()<5 and d.strftime('%m-%d') not in HOLIDAY_2027[m]
+    return not closed_reason(m,d)
+
+
+def endpoint(m, now):
+    if m == 'US':
+        return us_last_completed(now)
+    local = now.astimezone(BJT)
+    d = local.date()
+    close = 15*60 if m == 'CN' else (12 if d in HALF else 16)*60+10
+    if local.hour*60+local.minute < close:
+        d -= timedelta(days=1)
+    while not trading(m,d):
+        d -= timedelta(days=1)
+    return d
+
+
+def sessions(m, end, n):
+    out = []
+    while len(out) < n:
+        if trading(m,end):
+            out.append(end)
+        end -= timedelta(days=1)
+    return out[::-1]
+
+
+def canonical(s, m):
+    return re.sub(r'^(105|106|107)\.', '', s).upper() if m == 'US' else s
+
+
+def universe(root, m, end):
+    from modules.monitor.trend_service import TrendService
+    symbols = {}
+    for collect in (TrendService._baseline_seed_items, TrendService._watchlist_seed_items, TrendService._paper_trade_seed_items):
+        for it in collect().get(m, []):
+            symbols[canonical(it['symbol'],m)] = it.get('name') or ''
+    with closing(sqlite3.connect(f'file:{root}/data/ledger.db?mode=ro',uri=True)) as db:
+        for table, col in [('trendseedpool','date'),('dailyrank','amount'),('trenddailybar','amount')]:
+            for s,name in db.execute(f'SELECT symbol,name FROM {table} WHERE market=? AND date BETWEEN ? AND ? ORDER BY {col} DESC,symbol',
+                                     (m,end-timedelta(days=90),end)):
+                symbols.setdefault(canonical(s,m),name or '')
+    industries = {}
+    with closing(sqlite3.connect(f'file:{root}/data/meta.db?mode=ro',uri=True)) as db:
+        for s,name,sector in db.execute('SELECT a.symbol,a.name,i.name FROM asset a LEFT JOIN asset_industry_link l ON l.symbol=a.symbol LEFT JOIN industry i ON i.code=l.industry_code WHERE a.market=? ORDER BY l.is_primary DESC,i.code',(m,)):
+            code = canonical(s,m)
+            if code in symbols:
+                if sector:
+                    industries.setdefault(code,sector)
+                if not symbols[code]:
+                    symbols[code] = name
+    return symbols, industries
+
+
+def equity(s, name, m):
+    if m == 'HK' and (not re.fullmatch(r'\d{5}',s) or 7000 <= int(s) < 8000 or s == '09747'):
+        return False
+    if m == 'CN' and not re.fullmatch(r'[03689]\d{5}',s):
+        return False
+    if m == 'US' and (not re.fullmatch(r'[A-Z]{1,5}(?:\.[AB])?',s) or s in {'SPY','QQQ','DIA','IWM','VOO','GLD','SLV','SMH','SOXX','TQQQ','SQQQ','SOXL','SOXS','VTI','ARKK','UVXY','VXX','IBIT','TLT','VIX','XLK','XLF','XLE','IVV'}):
+        return False
+    return not re.search(r'ETF|ETN|基金|牛熊|两倍|反向|PROSHARES|DIREXION|[23]X\b|^\*?ST\b', name, re.I)
+
+
+def history(m, s):
+    code = quote_code(s,m)
+    r = requests.get('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
+                     params={'param':f'{code},day,,,90,'}, timeout=9)
+    r.raise_for_status()
+    out = {}
+    for row in r.json()['data'][code]['day']:
+        d = date.fromisoformat(row[0])
+        p, v = float(row[2]), float(row[5])
+        if d in out or not (math.isfinite(p) and math.isfinite(v) and p > 0 and v >= 0):
+            raise ValueError('bad daily bar')
+        out[d] = (p,v*(100 if m=='CN' else 1))
+    return out
+
+
+def us_counters(symbols):
+    counters = {}
+    for idx in range(0,len(symbols),100):
+        batch = symbols[idx:idx+100]
+        try:
+            r = requests.get('https://qt.gtimg.cn/q='+','.join('us'+s for s in batch),timeout=10)
+            r.raise_for_status()
+            for line in r.content.decode('gbk','ignore').splitlines():
+                fields = line.split('~')
+                if len(fields)<3:
+                    continue
+                counter = fields[2]
+                base,_,venue = counter.rpartition('.')
+                if base in batch and venue in ('OQ','N','AM'):
+                    counters[base]=counter
+        except requests.RequestException:
+            continue
+    return counters
+
+
+def extend(old, quote, market, end):
+    """Append only a completed session with continuity to the previous close."""
+    stamp=datetime.fromisoformat(quote['timestamp'])
+    if stamp.date()!=end or not trading(market,end):
+        return None
+    boundary=us_close_at(end).time() if market=='US' else datetime.strptime(
+        '15:00' if market=='CN' else '12:10' if end in HALF else '16:10','%H:%M').time()
+    if stamp.time()<boundary or (quote.get('volume') or 0)<=0:
+        return None
+    if not math.isclose(quote.get('prev_close') or 0,old['prices'][-1],rel_tol=.0001):
+        return None
+    return old['prices'][1:]+[quote['price']],old['volume'][1:]+[quote['volume']]
+
+
+def gather(root,m,end,previous=None):
+    symbols, sectors = universe(root,m,end)
+    pool = [s for s in symbols if equity(s,symbols[s],m)]
+    quotes = fetch_quotes(pool,m)
+    eligible = []
+    for s,q in quotes.items():
+        if (q['timestamp'][:10] == str(end) and (q.get('market_cap') or 0) >= TIERS[m][-1]*1e8
+                and (q.get('amount') or 0)>0 and (m!='HK' or q['price']>=5)
+                and equity(s,q.get('name') or '',m)):
+            eligible.append(s)
+    # Balance the most actively traded names with recent trend seeds.
+    liquid = sorted(eligible,key=lambda s:(-quotes[s]['amount'],s))
+    selected = list(dict.fromkeys(liquid[:220]+[s for s in pool if s in quotes and s in eligible]+liquid))[:360]
+    counts = Counter(pool=len(pool),quotes=len(quotes),qualified=len(eligible),sampled=len(selected))
+    counters = us_counters(selected) if m=="US" else {}
+    days = sessions(m,end,60)
+    prior={}
+    if previous and previous['market']==m and previous['session_date']==str(days[-2]):
+        prior={r['symbol']:r for r in previous['rows']}
+    unavailable=threading.Event()
+    def get(s):
+        try:
+            q=quotes[s]
+            cached=extend(prior[s],q,m,end) if s in prior else None
+            if cached:
+                prices,volume=cached
+            else:
+                if unavailable.is_set():
+                    return 'source_error',None
+                time.sleep(.35)
+                points=history(m,counters[s] if m=='US' else s)
+                if end not in points or not math.isclose(points[end][0],q['price'],rel_tol=.0001):
+                    return 'close_mismatch',None
+                if any(d not in points for d in days):
+                    return 'incomplete',None
+                prices,volume=[points[d][0] for d in days],[points[d][1] for d in days]
+            return 'valid',dict(symbol=s,name=q.get('name') or symbols[s],sector=sectors.get(s),
+                                cap=q['market_cap']/1e8,amount=q['amount'],
+                                prices=prices,volume=volume)
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (403,429,501):
+                unavailable.set()
+            return 'source_error',None
+        except (requests.RequestException,KeyError,ValueError,TypeError,IndexError):
+            return 'source_error',None
+    data=[]
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        for reason,row in ex.map(get,selected):
+            counts[reason]+=1
+            if row:
+                data.append(row)
+    return dict(market=m,session_date=str(end),counts=dict(counts),rows=data)
+
+
+def percentile(values, x):
+    return (sum(v<x for v in values) + .5*values.count(x))/len(values)
+
+
+def features(data):
+    m,end = data['market'],date.fromisoformat(data['session_date'])
+    days = sessions(m,end,60)
+    indices = [max(i for i,d in enumerate(days) if d <= end-timedelta(days=n)) for n in (20,60)]
+    result=[]
+    for a in data['rows']:
+        p,v=a['prices'],a['volume']
+        if len(p)!=60 or len(v)!=60 or any(not .55 < y/x < 1.8 for x,y in zip(p,p[1:])):
+            continue
+        r20,r60=[100*(p[-1]/p[i]-1) for i in indices]
+        # Traded value proxy is only used for cross-sectional ranks; display actual turnover.
+        cash=[x*y for x,y in zip(p,v)]
+        liquidity=median(cash[-20:])
+        if liquidity<=0 or median(cash[-40:-20])<=0:
+            continue
+        ratio=liquidity/median(cash[-40:-20])
+        ma20=sum(p[-20:])/20
+        ma60=sum(p)/60
+        above=sum(p[i]>=sum(p[i-19:i+1])/20 for i in range(40,60))/20
+        steady=sum(p[i]>p[i-5] for i in range(24,60,5))/8
+        dd=max(1-p[i]/max(p[20:i+1]) for i in range(20,60))
+        risk=math.sqrt(sum(math.log(y/x)**2 for x,y in zip(p[-21:],p[-20:]))/20)
+        i=next(i for i,floor in enumerate(TIERS[m]) if a['cap']>=floor)
+        result.append(dict(symbol=a['symbol'],raw_symbol=a['symbol'],name=a['name'],sector=a['sector'],
+            price=p[-1],price_date=str(end),market_cap=round(a['cap'],2),amount=a['amount'],
+            tier=i,return_20d=r20,return_60d=r60,return_pct=r60,baseline_dates=[str(days[j]) for j in indices],
+            liquidity=liquidity,volume_ratio=ratio,ma_gap_pct=100*(ma20/ma60-1),
+            high_gap_pct=100*(p[-1]/max(p)-1),above=p[-1]>=ma20,
+            persistence=.6*above+.4*steady,drawdown=dd,risk=risk))
+    return result
+
+
+def shortlist(data):
+    rows=features(data)
+    if len(rows)<30 or len(rows)<.65*data['counts']['sampled'] or data['counts']['quotes']<.7*data['counts']['pool']:
+        raise ValueError('insufficient validated market coverage')
+    keys=('return_20d','return_60d','liquidity','volume_ratio','drawdown','risk')
+    values={k:[r[k] for r in rows] for k in keys}
+    passed=[]
+    for r in rows:
+        ps={k:percentile(values[k],r[k]) for k in keys}
+        a,b=FLOORS[r['tier']]
+        strength=.45*ps['return_20d']+.55*ps['return_60d']
+        if (r['return_20d']<a or r['return_60d']<b or strength<.60 or ps['liquidity']<.20
+                or not r['above'] or r['ma_gap_pct']<1 or r['high_gap_pct'] < -15 or r['persistence']<.5):
+            continue
+        peers=[p for p in rows if r['sector'] and r['sector']==p['sector']]
+        r['market_percentile']=round(strength*100,1)
+        if len(peers)>=5:
+            sector=sum(percentile([p[k] for p in peers],r[k]) for k in keys[:2])/2
+            strength=.75*strength+.25*sector
+            r['industry_percentile']=round(sector*100,1)
+        liquid=.75*ps['liquidity']+.25*ps['volume_ratio']
+        stability=1-.6*ps['drawdown']-.4*ps['risk']
+        r['liquidity_percentile']=round(100*ps['liquidity'],1)
+        r['base_score']=30*strength+25*r['persistence']+20*liquid+15*stability
+        passed.append(r)
+    return sorted(passed,key=lambda r:(-r['base_score'],r['symbol']))
+
+
+def evidence(items,end):
+    # Ownership changes only. Insider sales, custody and changes in position
+    # value alone are not proof that institutions bought or sold shares.
+    for key in ('institution_holding','fund_holding','alpha_institutional'):
+        for item in items:
+            if item.get('key')!=key or not item.get('source'):
+                continue
+            try:
+                raw=str(item['asof'])
+                if re.fullmatch(r'20[0-9]{2}[1-4]',raw):
+                    quarter=int(raw[-1])
+                    stamp=date(int(raw[:4]),quarter*3,[31,30,30,31][quarter-1])
+                else:
+                    stamp=date.fromisoformat(raw[:10])
+                if key!='alpha_institutional' and not (item['start_value']>0 and item['end_value']>=0):
+                    continue
+                delta=float(item['delta_pct' if key=='alpha_institutional' else 'delta_abs'])
+                if 0<=(end-stamp).days<=130 and math.isfinite(delta):
+                    return dict(asof=str(stamp),key=key,delta=delta,source=item['source'])
+            except (ValueError,KeyError,TypeError):
+                continue
+    return None
+
+
+def rank(data, lookup):
+    candidates=shortlist(data)
+    m=data['market']
+    info={}
+    # Size each enrichment request within the existing US provider limit.
+    for start in range(0,len(candidates),8):
+        batch=[r['symbol'] for r in candidates[start:start+8]]
+        try:
+            info.update(lookup(m,batch))
+        except Exception:
+            continue
+    end=date.fromisoformat(data['session_date'])
+    for r in candidates:
+        payload=info.get(r['symbol']) or {}
+        for k,v in payload.items():
+            if k.startswith('inst_') or k in ('capital_signal','capital_signal_coverage'):
+                r[k]=v
+        signal=payload.get('capital_signal') or {}
+        r['capital_signal_items']=signal.get('items') or []
+        r['capital_signal_score']=signal.get('score') or 0
+        proof=evidence(r['capital_signal_items'],end)
+        r['inst_used']=bool(proof)
+        r['institution_evidence']=proof
+        bonus=5
+        if proof:
+            bonus=10 if proof['delta']>0 else 0 if proof['delta']<0 else 5
+        r['trend_score']=round(r['base_score']+bonus if proof else r['base_score']/0.9,2)
+        r['catalyst_tags']='同池强度 P%.0f · 流动性 P%.0f · 高点回撤 %.1f%%' % (
+            r['market_percentile'],r['liquidity_percentile'],-r['high_gap_pct'])
+        if proof:
+            r['catalyst_tags']+=' · 持仓数据 '+proof['asof']
+        for k in ('return_20d','return_60d','return_pct','ma_gap_pct','high_gap_pct'):
+            r[k]=round(r[k],2)
+    rows=sorted(candidates,key=lambda r:(-r['trend_score'],r['symbol']))[:10]
+    return dict(session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
+                counts=dict(data['counts'],eligible=len(candidates)),items=rows)
+
+
+def read_board(root, market, now):
+    markets,meta={},{}
+    for m in ([market] if market else TIERS):
+        end=str(endpoint(m,now))
+        try:
+            board=json.loads((root/'data/slow_trend'/f'{m}.json').read_text())
+            if board['market']!=m or board['session_date']!=end:
+                raise ValueError('session mismatch')
+            markets[m]=board['items']
+            meta[m]={k:board[k] for k in ('session_date','generated_at','counts')}
+        except (OSError, ValueError, KeyError):
+            markets[m]=[]
+            meta[m]=dict(session_date=end,pending=True)
+    return dict(mode='slow',days=60,limit=10,market=market,markets=markets,meta=meta,
+                stale=any(v.get('pending') for v in meta.values()),version='slow-2')

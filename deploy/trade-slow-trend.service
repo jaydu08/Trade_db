@@ -1,0 +1,12 @@
+[Unit]
+Description=Compute close-based market slow trends
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Trade_db
+ExecStart=/root/.pyenv/versions/3.12.12/bin/python3 /root/Trade_db/scripts/update_slow_trend.py
+Nice=10
+TimeoutStartSec=1200
+MemoryMax=480M
+Environment=OPENBLAS_NUM_THREADS=1

@@ -100,6 +100,9 @@ interface TrendItem {
 
 type TrendMode = 'hot' | 'daily' | 'slow'
 interface TrendCacheEntry {
+  asof?: string
+  pending?: boolean
+  valid?: number
   items: TrendItem[]
   ts: number
 }
@@ -289,7 +292,9 @@ async function fetchTrend(force = false) {
     const raw = res.data.markets || {}
     const sourceItems = Array.isArray(raw[market]) ? raw[market] : []
     const nextItems = normalizeTrendItems(market, sourceItems, mode)
-    trendCache.value = { ...trendCache.value, [key]: { items: nextItems, ts: Date.now() } }
+    trendCache.value = { ...trendCache.value, [key]: { items: nextItems, ts: Date.now(),
+      asof: res.data.meta?.[market]?.session_date, pending: res.data.meta?.[market]?.pending,
+      valid: res.data.meta?.[market]?.counts?.valid } }
   } catch (e: any) {
     if (!hasCachedRows || force) {
       ElMessage.error(e?.response?.data?.detail || '加载趋势数据失败')
@@ -516,10 +521,11 @@ function handleSortChange(payload: any) {
           @click="activeDays = d"
         >{{ d }}天</button>
       </div>
-      <div v-else class="mode-criteria slow-criteria">20日≥12% · 60日≥30% · 高市值/高成交额</div>
+      <div v-else class="mode-criteria slow-criteria">市值分层 · 20/60 自然日 · 同市场比较 · 最多 10 只</div>
       <div v-if="!(activeMode === 'hot' && activeDays === 1)" class="meta-text">
         {{ metaPrefix() }} {{ totalItems }} 个标的
-        <span v-if="currentCacheAgeText"> · {{ currentCacheAgeText }}</span>
+        <span v-if="activeMode === 'slow' && currentCache?.asof"> · {{ currentCache.asof }} {{ currentCache.pending ? '等待收盘数据' : '收盘 · 核验 ' + currentCache.valid + ' 只' }}</span>
+        <span v-else-if="currentCacheAgeText"> · {{ currentCacheAgeText }}</span>
         <span v-if="isRefreshingCurrent"> · 后台刷新中</span>
       </div>
       <button v-if="!(activeMode === 'hot' && activeDays === 1)" class="refresh-btn" :class="{ refreshing: isRefreshingCurrent }" :disabled="isRefreshingCurrent" @click="fetchTrend(true)">
@@ -529,7 +535,13 @@ function handleSortChange(payload: any) {
 
     <HeatmapView v-if="activeMode === 'hot' && activeDays === 1" :initial-market="activeMarket" @select-stock="openNarrative" />
     <template v-else>
-    <el-table :data="pagedItems" v-loading="loading" size="small" @sort-change="handleSortChange">
+    <details v-if="activeMode === 'slow'" class="slow-help">
+      <summary>如何入选？机构持仓仅在有可核验数据时计分</summary>
+      <p>市值从高到低分四档，{{ activeMarket === 'US' ? '2000 / 500 / 100 / 30 亿美元' : '3000 / 800 / 200 / 100 亿' + (activeMarket === 'HK' ? '港元' : '元') }}。20 / 60 自然日涨幅分别至少为 4% / 10%、7% / 15%、10% / 20%、12% / 25%。按不复权收盘价计算，基准日休市则取此前交易日。</p>
+      <p>同池强度至少 P60，流动性至少 P20。P90 表示超过约 90% 的同市场候选。流动性以近 20 个交易日收盘价乘成交股数的中位数估算。收盘价不低于 20 日线，20 日线高于 60 日线至少 1%，距 60 日高点回撤不超过 15%。</p>
+      <p>相对强度 30%、持续性 25%、流动性 20%、回撤与波动 15%、机构持仓变化 10%。同行至少 5 只才加入行业比较。持仓数据不足时按其余四项归一，入榜不代表机构正在买入。</p>
+    </details>
+    <el-table :empty-text="activeMode === 'slow' ? (currentCache?.pending || !currentCache ? '等待完整行情，暂不排名' : '本期没有符合条件的标的') : '暂无数据'" :data="pagedItems" v-loading="loading" size="small" @sort-change="handleSortChange">
       <el-table-column prop="rank" label="#" width="46" />
       <el-table-column prop="symbol" label="代码" width="98" />
       <el-table-column prop="name" label="名称" width="110" />
@@ -578,18 +590,18 @@ function handleSortChange(payload: any) {
           </el-tooltip>
         </template>
       </el-table-column>
-      <el-table-column label="催化标签" min-width="168">
+      <el-table-column :label="activeMode === 'slow' ? '入选依据 · P 为同池百分位' : '催化标签'" min-width="168">
         <template #default="{ row }">
           <span class="catalyst-text">{{ row.catalyst_tags || "-" }}</span>
         </template>
       </el-table-column>
-      <el-table-column v-if="activeMode !== 'daily'" prop="days_on_list" label="上榜天数" width="88" sortable="custom">
+      <el-table-column v-if="activeMode === 'hot'" prop="days_on_list" label="上榜天数" width="88" sortable="custom">
         <template #default="{ row }">{{ row.days_on_list }}d</template>
       </el-table-column>
       <el-table-column prop="score" label="评分" width="110" sortable="custom">
         <template #default="{ row }">
           <div class="score-wrap">
-            <span class="stars">{{ "★".repeat(scoreStars(row.score)) }}{{ "☆".repeat(5 - scoreStars(row.score)) }}</span>
+            <span v-if="activeMode !== 'slow'" class="stars">{{ "★".repeat(scoreStars(row.score)) }}{{ "☆".repeat(5 - scoreStars(row.score)) }}</span>
             <span class="score-num">{{ row.score.toFixed(1) }}</span>
           </div>
         </template>
@@ -740,6 +752,8 @@ function handleSortChange(payload: any) {
   font-weight: 600;
   white-space: nowrap;
 }
+.slow-help { font-size: 13px; line-height: 1.65; margin: 8px 0; color: var(--text-secondary); }
+.slow-help summary { cursor: pointer; }
 .slow-criteria {
   color: #8a4b00;
   background: rgba(245, 158, 11, 0.12);
