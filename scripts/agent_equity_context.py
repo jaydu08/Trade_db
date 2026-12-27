@@ -1,7 +1,6 @@
 """Public point-in-time equity context. Reads only dated market data, no network."""
 from collections import defaultdict
 from datetime import date, datetime
-import gzip
 import hashlib
 import json
 import logging
@@ -34,8 +33,13 @@ def frozen(root, m, end, cutoff):
     path=root/'data/slow_trend/research'/m/f'{end}.{VERSION}.json.gz'
     if not path.exists():
         return None,'no_frozen_board_for_session'
-    with gzip.open(path,'rt',encoding='utf8') as stream:
-        book=json.load(stream)
+    from modules.monitor.forward_book import frozen_session, publication
+    book=frozen_session(root/'data/slow_trend',m,end)
+    if 'publication' in book:
+        board,_=publication(book)
+        visible=json.loads((root/'data/slow_trend'/f'{m}.json').read_text())
+        if visible!=board:
+            return None,'pending_verified_board_publication'
     data=book['data']
     stamp=datetime.fromisoformat(book['generated_at'])
     if (book['version']!=VERSION or data['market']!=m or data['session_date']!=str(end)

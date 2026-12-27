@@ -417,7 +417,7 @@ def evidence(items,end):
     return None
 
 
-def rank(data, lookup, capture=None):
+def rank(data, lookup, capture=None, *, frozen_proofs=None):
     rows=features(data)
     data['control_universe']=[r['symbol'] for r in rows]
     signals=scan(data,rows)
@@ -427,7 +427,7 @@ def rank(data, lookup, capture=None):
     info={}
     # Size each enrichment request within the existing US provider limit.
     symbols=list(dict.fromkeys(r['symbol'] for r in candidates+baseline))
-    for start in range(0,len(symbols),8):
+    for start in range(0,len(symbols) if frozen_proofs is None else 0,8):
         batch=symbols[start:start+8]
         try:
             info.update(lookup(m,batch))
@@ -442,7 +442,8 @@ def rank(data, lookup, capture=None):
         signal=payload.get('capital_signal') or {}
         r['capital_signal_items']=signal.get('items') or []
         r['capital_signal_score']=signal.get('score') or 0
-        proof=evidence(r['capital_signal_items'],end)
+        proof=(evidence(r['capital_signal_items'],end) if frozen_proofs is None
+               else frozen_proofs.get(r['symbol']))
         r['inst_used']=bool(proof)
         r['institution_evidence']=proof
         bonus=5

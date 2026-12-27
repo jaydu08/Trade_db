@@ -1,5 +1,6 @@
 """Frozen, versioned close-to-close research. Only refresh_metrics can fetch quotes."""
 import gzip
+import hashlib
 import json
 import logging
 import math
@@ -42,7 +43,54 @@ def _pick(row, fields):
     return {k: row[k] for k in fields if k in row}
 
 
-def freeze(folder, data, board, candidates):
+_HISTORY_FIELDS = ('market', 'session_date', 'counts', 'rows', 'sector_map', 'volume_schema', 'methods_revision')
+_BOARD_FIELDS = """
+symbol raw_symbol name sector sector_source sector_asof price price_date market_cap amount tier
+return_20d return_60d return_pct baseline_dates liquidity volume_ratio liquidity_basis turnover_ratio_basis
+ma_gap_pct high_gap_pct above persistence drawdown risk jump_days best_day_pct ex_best_pct positive_weeks
+above_days spark return_5s previous_5s prior_40s breakout turnover_5v20 residual_z tags market_percentile
+peer_count industry_percentile liquidity_percentile base_score flags risk_percentile profile
+inst_factor inst_label inst_change_pp inst_delta_abs inst_delta_pct inst_start_value inst_end_value
+inst_start_date inst_end_date inst_metric_unit inst_date inst_source inst_text inst_direction
+capital_signal_score inst_used trend_score catalyst_tags score_rank legacy_rank
+""".split()
+_PROOF_FIELDS = ('asof','key','delta','source')
+_SIGNAL_FIELDS = ('symbol','name','price','sector','return_20d','return_60d','return_5s',
+                  'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z','tags')
+
+
+def _display_row(row):
+    """Copy public display fields only, never an upstream provider payload."""
+    out = _pick(row, _BOARD_FIELDS)
+    out['capital_signal_items'] = [_pick(item, ('key','label','value','direction','score','source','asof',
+        'tooltip','start_value','end_value','delta_abs','delta_pct','start_date','end_date','unit'))
+        for item in row.get('capital_signal_items', [])]
+    if row.get('capital_signal_coverage'):
+        out['capital_signal_coverage'] = _pick(row['capital_signal_coverage'],
+            ('status','text','reason','hit','missing','item_count','latest_asof'))
+    # Components and the dated proof already live in the frozen candidates.
+    return out
+
+
+def _digest(book):
+    body = {k:v for k,v in book.items() if k!='publication_sha256'}
+    return hashlib.sha256(json.dumps(body,sort_keys=True,ensure_ascii=False,allow_nan=False,
+                                     separators=(',',':')).encode()).hexdigest()
+
+
+def check_display(book,board):
+    data=book['data']
+    if (board['version'],board['market'],board['session_date'],board['generated_at']) != (
+            book['version'],data['market'],data['session_date'],book['generated_at']):
+        raise ValueError('frozen board identity mismatch')
+    for key,profile in (('items','steady'),('jump','jump'),('swing','swing')):
+        picks=[r for r in book['candidates'] if r['profile']==profile][:10]
+        actual=board.get(key,[])
+        if [(r['symbol'],r['trend_score']) for r in actual]!=[(r['symbol'],r['trend_score']) for r in picks]:
+            raise ValueError('frozen board ranking mismatch')
+
+
+def freeze(folder, data, board, candidates, *, publish=False):
     """Only market data and strategy outputs. Never replace the first publication."""
     path = folder/'research'/data['market']/f"{data['session_date']}.{VERSION}.json.gz"
     if path.is_file():
@@ -51,12 +99,24 @@ def freeze(folder, data, board, candidates):
                          'legacy', 'legacy_groups', 'signals', 'tracking', 'methods_revision', 'volume_schema',
                          'control_universe'))
     clean['rows'] = [_pick(r, ('symbol', 'name', 'sector', 'sector_source', 'sector_asof',
-                               'cap', 'amount', 'prices', 'volume', 'cash_observed',
+                               'cap', 'amount', 'amount_timestamp', 'prices', 'volume', 'cash_observed',
                                'cash_provider', 'cash_checked_at')) for r in data['rows']]
     fields = ('symbol', 'trend_score', 'score_rank', 'profile', 'components', 'flags',
               'institution_evidence', 'legacy_rank')
     book = dict(version=VERSION, generated_at=board['generated_at'], data=clean,
                 candidates=[_pick(r, fields) for r in candidates])
+    if publish:
+        check_display(book,board)
+        clean['signals'] = [_pick(row,_SIGNAL_FIELDS) for row in data['signals']]
+        clean['counts'] = {k:v for k,v in data['counts'].items() if type(v) is int}
+        for item in book['candidates']:
+            if item.get('institution_evidence'):
+                item['institution_evidence'] = _pick(item['institution_evidence'],_PROOF_FIELDS)
+            if item.get('components'):
+                item['components'] = _pick(item['components'],('strength','persistence','liquidity','stability'))
+        book['publication'] = {key:[_display_row(row) for row in board[key]]
+                               for key in ('items','jump','swing')}
+        book['publication']['counts'] = {k:v for k,v in board['counts'].items() if type(v) is int}
     # Commit matches with the signal. Never reconstruct controls for a historic frozen book.
     # Current ranking code supplies the exact post-feature pool. A present
     # empty pool means no matches, never fall back to unfiltered input rows.
@@ -66,7 +126,34 @@ def freeze(folder, data, board, candidates):
         control_rows = [row for row in control_rows if row['symbol'] in eligible]
     clean['controls'] = _match_controls(control_rows, _groups(book))
     clean['control_method'] = CONTROL_METHOD
+    if publish:
+        book['publication_sha256'] = _digest(book)
     _first_write(path, book)
+
+
+def frozen_session(folder,market,end,version=VERSION):
+    path=folder/'research'/market/f'{end}.{version}.json.gz'
+    if not path.exists():
+        return None
+    book=_read(path)
+    data=book['data']
+    if (book['version'],data['market'],data['session_date'])!=(version,market,str(end)):
+        raise ValueError('foreign frozen session')
+    return book
+
+
+def publication(book):
+    """Replay the first successful freeze. Old files cannot supply a replacement board."""
+    if 'publication' not in book:
+        return None
+    data=book['data']
+    board=dict(book['publication'],version=book['version'],market=data['market'],
+               session_date=data['session_date'],generated_at=book['generated_at'],signals=data['signals'])
+    check_display(book,board)
+    picks={r['symbol']:r for r in book['candidates']}
+    for key in ('items','jump','swing'):
+        board[key]=[dict(r,**_pick(picks[r['symbol']],('institution_evidence','components'))) for r in board[key]]
+    return board,_pick(data,_HISTORY_FIELDS)
 
 
 def next_session(m, d):
@@ -237,7 +324,11 @@ def _compact(book):
 
 def _read(path):
     with gzip.open(path, 'rt', encoding='utf8') as stream:
-        return json.load(stream)
+        book=json.load(stream)
+    if 'publication' in book or 'publication_sha256' in book:
+        if 'publication' not in book or book.get('publication_sha256')!=_digest(book):
+            raise ValueError('frozen publication checksum mismatch')
+    return book
 
 
 def _panel(folder, market, end=None):
