@@ -243,6 +243,43 @@ def percentile(values, x):
     return (sum(v<x for v in values) + .5*values.count(x))/len(values)
 
 
+def attach_turnover(root,data,end):
+    """Freeze same-close monetary values, never volume times price, for the last 40 sessions."""
+    from modules.ingestion.session_amounts import lookup, same_close, valid
+    m=data['market']
+    if m not in ('CN','HK'):
+        return
+    days=sessions(m,end,40)
+    cash=lookup(root,m,days,{r['symbol'] for r in data['rows']})
+    for r in data['rows']:
+        observed,source,stamps=[],[],[]
+        for day,p in zip(days,r['prices'][-40:],strict=True):
+            q=cash.get((r['symbol'],str(day)))
+            if q and same_close(p,q[0]):
+                observed.append(q[1]);source.append(q[2]);stamps.append(q[3])
+            elif day==end and valid(r.get('amount')):
+                # Today's amount was collected on the same Tencent close as the price.
+                observed.append(r['amount']);source.append('Tencent EOD')
+            else:
+                observed.append(None);source.append(None)
+        r.update(cash_observed=observed,cash_provider=source,cash_checked_at=max(stamps,default=None))
+
+
+def trading_value(row):
+    """Require complete windows. Never compare an observed window to a proxy."""
+    actual=row.get('cash_observed') or []
+    fallback=[x*y for x,y in zip(row['prices'][-40:],row['volume'][-40:])]
+    def complete(n):
+        return len(actual)>=n and all(isinstance(v,(int,float)) and not isinstance(v,bool)
+                    and math.isfinite(v) and v>0 for v in actual[-n:])
+    direct=complete(20)
+    both=direct and complete(40)
+    cash=actual if both else fallback
+    latest=median((actual if direct else fallback)[-20:])
+    previous=median(cash[-40:-20])
+    return latest,median(cash[-20:])/previous if previous>0 else 0, direct, both
+
+
 def features(data):
     m,end = data['market'],date.fromisoformat(data['session_date'])
     days = sessions(m,end,60)
@@ -255,12 +292,9 @@ def features(data):
                 or any(not .55 < y/x < 1.8 for x,y in zip(p,p[1:]))):
             continue
         r20,r60=[100*(p[-1]/p[i]-1) for i in indices]
-        # Traded value proxy is only used for cross-sectional ranks; display actual turnover.
-        cash=[x*y for x,y in zip(p,v)]
-        liquidity=median(cash[-20:])
-        if liquidity<=0 or median(cash[-40:-20])<=0:
+        liquidity,ratio,direct,both=trading_value(a)
+        if liquidity<=0 or ratio<=0:
             continue
-        ratio=liquidity/median(cash[-40:-20])
         ma20=sum(p[-20:])/20
         ma60=sum(p)/60
         above=sum(p[i]>=sum(p[i-19:i+1])/20 for i in range(40,60))/20
@@ -274,7 +308,10 @@ def features(data):
             sector_source=a.get('sector_source'),sector_asof=a.get('sector_asof'),
             price=p[-1],price_date=str(end),market_cap=round(a['cap'],2),amount=a['amount'],
             tier=i,return_20d=r20,return_60d=r60,return_pct=r60,baseline_dates=[str(days[j]) for j in indices],
-            liquidity=liquidity,volume_ratio=ratio,ma_gap_pct=100*(ma20/ma60-1),
+            liquidity=liquidity,volume_ratio=ratio,
+            liquidity_basis='reported_20' if direct else 'price_volume_proxy',
+            turnover_ratio_basis='reported_40' if both else 'price_volume_proxy',
+            ma_gap_pct=100*(ma20/ma60-1),
             high_gap_pct=100*(p[-1]/max(p)-1),above=p[-1]>=ma20,
             persistence=.6*above+.4*steady,drawdown=dd,risk=risk,
             jump_days=jumps,**robust_path(p,indices[0]),above_days=round(above*20),spark=p[-20:]))
@@ -411,7 +448,9 @@ def rank(data, lookup, capture=None):
     if capture is not None:
         capture.extend(previous)
     return dict(version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
-                counts=dict(data['counts'],ranking_pool=len(rows),sector_coverage=sum(bool(r['sector']) for r in rows),
+                counts=dict(data['counts'],ranking_pool=len(rows),
+                            cash20=sum(r['liquidity_basis']=='reported_20' for r in rows),
+                            cash40=sum(r['turnover_ratio_basis']=='reported_40' for r in rows),sector_coverage=sum(bool(r['sector']) for r in rows),
                             sector_scored=sum('industry_percentile' in r for r in candidates),eligible=len(candidates),steady=len(steady),jump=len(jump),swing=len(swing),signals=len(signals)),
                 items=steady[:10],jump=jump[:10],swing=swing[:10],signals=signals)
 

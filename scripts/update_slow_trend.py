@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 load_dotenv(ROOT/'.env')
-from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint, VERSION, REVISION, normalize_history
+from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint, VERSION, REVISION, normalize_history, attach_turnover
 from modules.ingestion.institutional_factor import get_institutional_change_map
 
 
@@ -40,7 +40,7 @@ def supplement_amounts(root,m,end):
     from modules.monitor.market_board import load_panel
     from modules.monitor.slow_trend import sessions
     # Two batches per run at most. Revisit gaps even on a no-change close.
-    missing=set(sessions(m,end,30))-session_amounts.complete_days(root,m)
+    missing=set(sessions(m,end,40))-session_amounts.complete_days(root,m)
     result=session_amounts.collect(root,m,sorted(missing,reverse=True)[:2],timeout=100)
     panel=load_panel(root,m,end)[0]
     extra=turnover_fallback.refresh(root,m,end,panel)
@@ -70,6 +70,7 @@ def update(folder,m):
     else:
         data=gather(ROOT,m,end,previous)
     data['methods_revision']=REVISION
+    attach_turnover(ROOT,data,end)
     from modules.ingestion.listed_sectors import enrich, freeze_classifications
     enrich(folder,data,end)
     freeze_classifications(folder,data,end)
