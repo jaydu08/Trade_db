@@ -10,8 +10,8 @@ from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from agent_research_focus import build_focus
-from agent_market_extensions import build_extensions
-from agent_market_calendar import archived_session
+from agent_market_extensions import build_extensions, check_hk_window, hk_reference
+from agent_market_calendar import archived_session, closed_reason, SOURCES
 from modules.market_sessions import us_last_completed, us_is_session, CALENDAR_SOURCE
 
 from generate_agent_snapshot import (NEW_YORK, SHANGHAI, classify_stock_asset, verified_hk_product,
@@ -132,6 +132,7 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
         local_now = now.astimezone(SHANGHAI)
         today = local_now.date().isoformat()
         incomplete_markets = set()
+        skipped = defaultdict(set)
         for row in raw:
             written = utc_naive_iso(row['updated_at'])
             if (written and datetime.fromisoformat(written) > now.astimezone(timezone.utc)
@@ -144,6 +145,9 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                 incomplete_markets.add(row['market'])
                 continue
             if row['date'] > today:
+                continue
+            if row['market'] == 'HK' and closed_reason(row['market'], date.fromisoformat(row['date'])):
+                skipped[row['market']].add(row['date'])
                 continue
             key = (row['market'], str(row['symbol']))
             point_day = archive_session(row['market'],row['date'],row['source']).isoformat()
@@ -159,11 +163,15 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
         persistence = defaultdict(set)
         for row in db.execute('SELECT date,market,symbol FROM trendseedpool WHERE date>=?',
                               ((now.date() - timedelta(days=days)).isoformat(),)):
+            if row['market'] == 'HK' and (row['date'] > today or closed_reason(row['market'], date.fromisoformat(row['date'])) or (row['date'] == today and local_now.hour < 17)):
+                continue
             persistence[(row['market'], str(row['symbol']))].add(row['date'])
     market_sessions = defaultdict(set)
     for (market, _), by_day in seen.items():
         market_sessions[market].update(date.fromisoformat(day) for day in by_day)
     actual_reference = {market:max(sessions) for market,sessions in market_sessions.items() if sessions}
+    if market_sessions.get('HK'):
+        market_sessions['HK'].add(date.fromisoformat(hk_reference(now)))
     if market_sessions.get('US'):
         day = min(market_sessions['US'])
         while day <= us_last_completed(now):
@@ -190,6 +198,11 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                        'missing_reason': ('US archive misses latest completed exchange session' if market=='US' and actual_reference.get(market)!=us_last_completed(now)
                                           else 'latest US session has fewer than 10 securities' if market=='US' and latest_count < 10
                                           else None if last else 'no historical bars')})
+        if market == 'HK':
+            health[-1].update(excluded_closed_dates=sorted(skipped[market]), calendar_basis='TrendDailyBar excluding closures: ' + SOURCES[market])
+            health[-1]['expected_session_date'] = hk_reference(now)
+            if actual_reference.get(market) != date.fromisoformat(hk_reference(now)):
+                health[-1].update(stale=True, missing_reason='HK archive misses latest completed session')
     for (market, symbol), by_day in seen.items():
         if market not in ('CN', 'HK', 'US', 'CF'):
             continue
@@ -236,8 +249,8 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
         else:
             eligibility, exclusion_reason = 'eligible', None
         asset_type, asset_source = classify_stock_asset(symbol, latest['name'], catalog_type(market,symbol,catalog_types))
-        if verified_product and verified_product.get('product_type') == 'INVERSE_ETF':
-            eligibility, exclusion_reason = 'non_stock_instrument', 'inverse ETF excluded from ordinary-stock ranking'
+        if verified_product and verified_product.get('product_type') in ('INVERSE_ETF','LEVERAGED_LONG_ETF'):
+            eligibility, exclusion_reason = 'non_stock_instrument', 'leveraged or inverse ETF excluded from ordinary-stock ranking'
         if market == 'CF':
             asset_type, asset_source = 'COMMODITY_FUTURE', 'Trade_db CF archive'
         amount_latest, amount_status, amount_reason = amount_measure(latest['amount'], latest['source'])
@@ -254,13 +267,14 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
             second_half = round(((1 + change / 100) / (1 + first_half / 100) - 1) * 100, 3)
         else:
             second_half = None
-        score = scores.get((market, symbol)) if market not in incomplete_markets else None
+        ignore_score = market in incomplete_markets or any(day > end.isoformat() for day in skipped[market])
+        score = None if ignore_score else scores.get((market, symbol))
         row = {'market': market, 'symbol': symbol, 'name': latest['name'],
                'asset_type': asset_type, 'asset_type_source': asset_source,
                'product_metadata': verified_product,
                'return_pct': change, 'trend_score': score,
                'trend_score_missing_reason': (None if score is not None else
-                   'current-day incomplete bars excluded; live Trend score not comparable' if market in incomplete_markets else
+                   'closed-session or incomplete bars excluded; live Trend score not comparable' if ignore_score else
                    'not selected by rising-only Trend algorithm'),
                'price': number(latest['close']), 'price_adjustment': 'unknown_from_existing_archive',
                'volume_change_pct': None, 'amount_change_pct': amount_change,
@@ -305,7 +319,9 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                'quality': 'partial', 'stale': (asset_session != us_last_completed(now) if market=='US' else (now.date() - asset_session).days > 5) or eligibility != 'eligible',
                'missing_reason': 'unadjusted/adjustment status unverified' }
         if eligibility == 'eligible':
-            groups[market].append(row)
+            if market == 'HK':
+                row['rank_group'] = 'funds' if asset_type in ('ETF','LEVERAGED_ETF') else 'equities'
+            groups[(market, row.get('rank_group'))].append(row)
         else:
             excluded[market].append(excluded_summary(row))
     for item in health:
@@ -314,7 +330,7 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
         limit = (25 if market in ('CN', 'US') else 12 if market == 'HK' else 3) if days == 7 else 10
         item['excluded_candidates'] = sorted(excluded[market], key=lambda r: abs(r['return_pct'] or 0), reverse=True)[:limit]
     output = []
-    for market, rows in groups.items():
+    for (market, rank_group), rows in groups.items():
         from agent_security_identity import deduplicate
         rows = deduplicate(rows)
         ordered = sorted(r['return_pct'] for r in rows)
@@ -330,7 +346,7 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
             row['relative_strength_rotation_pct'] = (
                 round((recent - phases['recent_half']) - (early - phases['earlier_half']), 3)
                 if early is not None and recent is not None and all(v is not None for v in phases.values()) else None)
-        output.extend(_rank(rows, 8 if market != 'CF' else 6))
+        output.extend(_rank(rows, 2 if rank_group == 'funds' else 8 if market != 'CF' else 6))
     return output, health
 
 
@@ -422,6 +438,9 @@ def macro_period(root, days, now):
                        'source': item.get('source'), 'coverage_pool': 'macro dashboard global-assets watchlist',
                        'quality': 'partial', 'stale': (now.date() - date.fromisoformat(str(item['asof'])[:10])).days > 7,
                        'missing_reason': 'source cache omits exact baseline date and adjustment status'})
+    for row in result:
+        check_hk_window(row, hk_reference(now))
+    result = [r for r in result if not r['stale']]
     if result:
         ordered = sorted(r['return_pct'] for r in result)
         median = ordered[len(ordered) // 2]
@@ -490,7 +509,7 @@ def build(root, crypto_db, days, now, scores=None):
                 for market in ('CN', 'HK', 'US', 'CF')}
     month_end_morning = (days == 30 and (now + timedelta(days=1)).month != now.month
                          and now.astimezone(SHANGHAI).hour < 17)
-    return {'schema_version': '1.2', 'snapshot_id': f'{days}d-{now.date().isoformat()}-{int(now.timestamp())}',
+    return {'schema_version': '1.2', 'archive_date': now.date().isoformat(), 'snapshot_id': f'{days}d-{now.date().isoformat()}-{int(now.timestamp())}',
             'generated_at': now.isoformat(timespec='seconds'), 'timezone': 'Asia/Shanghai',
             'research_focus': build_focus(root, now),
             'quant_signals': quant_summary(root,now,days,compact=True),

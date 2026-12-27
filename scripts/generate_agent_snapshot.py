@@ -144,6 +144,11 @@ def verified_hk_product(symbol):
     The product facts are from HKEX IFP fund pages BWT200 and BVZ635.
     """
     counter = str(symbol or '').split('.')[-1].zfill(5)
+    if counter == '07226':
+        return dict(asset_type='LEVERAGED_ETF', product_type='LEVERAGED_LONG_ETF',
+                    classification_source='HK 07226 TrendDailyBar: 南方两倍做多恒生科技 / 南方2倍做多恒科',
+                    leverage_factor=2, underlying_symbol='HSTECH', underlying='Hang Seng TECH Index',
+                    primary_counter=counter, trading_counter=counter, counter_status='unknown')
     inverse = {
         '07552': ('Hang Seng TECH Index', 'HSTECH',
                   'https://www.hkexnews.hk/listedco/listconews/sehk/2025/0829/2025082901858_c.pdf'),

@@ -9,6 +9,23 @@ from contextlib import closing
 from datetime import datetime
 
 
+def hk_reference(now):
+    from agent_market_calendar import last_session
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    local = now.astimezone(ZoneInfo('Asia/Hong_Kong'))
+    return last_session('HK', local.date() - timedelta(days=int(local.hour < 17))).isoformat()
+
+
+def check_hk_window(row, expected):
+    if row.get('listing_market') != 'HK':
+        return
+    row['expected_session_date'] = expected
+    row['same_window_verified'] = False  # exact 7/30d baseline is unavailable
+    if row.get('session_date') != expected:
+        row.update(stale=True, quality='stale', missing_reason='HK endpoint differs from completed session ' + expected)
+
+
 def number(value):
     try:
         value = float(value)
@@ -100,6 +117,8 @@ def build_extensions(root, crypto_db, now, days=None, full=False):
             baseline_dates={'1d': item.get('previous_session'), '3d': None, '7d': None, '30d': None},
             stale=stale, quality='stale' if stale else 'partial',
             missing_reason=item.get('missing_reason') or 'exact 3/7/30d baseline dates and exchange-session freshness verification unavailable')
+        if item.get('listing_market') == 'HK':
+            check_hk_window(row, hk_reference(now))
         etfs.append(row)
     if not etfs:
         issues.append('global index/ETF cache unavailable')

@@ -213,15 +213,34 @@ class PeriodTest(unittest.TestCase):
             self.assertEqual(verified_hk_product(symbol)['leverage_reset_period'], 'daily')
 
     def test_inverse_etfs_do_not_rank_as_ordinary_stocks(self):
-        for symbol in ('07552', '07500', '00700'):
+        for symbol in ('07552', '07500', '07226', '00700'):
             self._bar('HK', symbol, '2026-10-09', 100)
             self._bar('HK', symbol, '2026-10-16', 110)
         rows, health = period.stock_period(self.root, 7, self._weekly_now(), {})
         self.assertEqual({r['symbol'] for r in rows if r['market'] == 'HK'}, {'00700'})
         excluded = {r['symbol']: r for h in health for r in h['excluded_candidates']}
-        for symbol in ('07552', '07500'):
+        for symbol in ('07552', '07500', '07226'):
             self.assertEqual(excluded[symbol]['asset_type'], 'LEVERAGED_ETF')
             self.assertEqual(excluded[symbol]['eligibility_status'], 'non_stock_instrument')
+
+    def test_hk_holiday_and_fund_rank(self):
+        now = datetime.fromisoformat('2026-12-27T09:30:00+08:00')
+        for symbol in ('00700','07709'):
+            for day, value in [('17',100), ('24',110), ('25',999)]:
+                self._bar('HK',symbol,'2026-12-'+day,value)
+        rows, health = period.stock_period(self.root,7,now,{('HK','00700'):99})
+        hk = [r for r in rows if r['market']=='HK']
+        self.assertEqual({r['rank_group'] for r in hk}, {'funds','equities'})
+        for r in hk:
+            self.assertEqual((r['session_date'],r['return_pct'],r['rank']), ('2026-12-24',10,1))
+            self.assertIsNone(r['trend_score'])
+        self.assertIn('2026-12-25',next(h for h in health if h['domain']=='stocks_HK')['excluded_closed_dates'])
+
+    def test_hk_extension_endpoint(self):
+        row = dict(listing_market='HK', session_date='2026-10-22', stale=False)
+        period.check_hk_window(row, '2026-10-23')
+        self.assertTrue(row['stale'])
+        self.assertFalse(row['same_window_verified'])
 
     def test_hk_multiple_trading_counters(self):
         hk, usd = verified_hk_product('07747'), verified_hk_product('09747')
