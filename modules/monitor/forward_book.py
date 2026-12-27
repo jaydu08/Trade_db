@@ -17,7 +17,10 @@ LOG = logging.getLogger(__name__)
 HORIZONS = (5, 20, 60)
 COST_BPS = (0, 20, 50)
 MAX_EXTRA = 300  # Tencent fetch_quotes batches 100 names, up to three simultaneous requests.
-SCHEMA = 3
+SCHEMA = 5
+CONTROL_GROUPS = ('steady', 'jump', 'swing')
+CONTROL_METHOD = 'same_sector_cap2_amount3_v1'
+SUSPECT = 'path:possible_corporate_action_or_bad_quote'
 
 
 def _first_write(path, payload):
@@ -45,13 +48,25 @@ def freeze(folder, data, board, candidates):
     if path.is_file():
         return
     clean = _pick(data, ('market', 'session_date', 'counts', 'sector_map', 'classifications',
-                         'legacy', 'legacy_groups', 'signals', 'tracking'))
+                         'legacy', 'legacy_groups', 'signals', 'tracking', 'methods_revision', 'volume_schema',
+                         'control_universe'))
     clean['rows'] = [_pick(r, ('symbol', 'name', 'sector', 'sector_source', 'sector_asof',
-                               'cap', 'amount', 'prices', 'volume')) for r in data['rows']]
+                               'cap', 'amount', 'prices', 'volume', 'cash_observed',
+                               'cash_provider', 'cash_checked_at')) for r in data['rows']]
     fields = ('symbol', 'trend_score', 'score_rank', 'profile', 'components', 'flags',
               'institution_evidence', 'legacy_rank')
-    _first_write(path, dict(version=VERSION, generated_at=board['generated_at'], data=clean,
-                            candidates=[_pick(r, fields) for r in candidates]))
+    book = dict(version=VERSION, generated_at=board['generated_at'], data=clean,
+                candidates=[_pick(r, fields) for r in candidates])
+    # Commit matches with the signal. Never reconstruct controls for a historic frozen book.
+    # Current ranking code supplies the exact post-feature pool. A present
+    # empty pool means no matches, never fall back to unfiltered input rows.
+    control_rows = clean['rows']
+    if 'control_universe' in clean:
+        eligible = set(clean['control_universe'] or ())
+        control_rows = [row for row in control_rows if row['symbol'] in eligible]
+    clean['controls'] = _match_controls(control_rows, _groups(book))
+    clean['control_method'] = CONTROL_METHOD
+    _first_write(path, book)
 
 
 def next_session(m, d):
@@ -81,7 +96,77 @@ def _groups(snapshot):
 
 
 def _positive(x):
-    return isinstance(x, (float, int)) and math.isfinite(x) and x > 0
+    return isinstance(x, (float, int)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+
+
+def _match_controls(rows, groups):
+    """One control per signal within each group, never selected on later price availability.
+
+    The eligible controls are other analysed securities on this market/session,
+    excluding every new/old slow pick and every scan hit. Require the same
+    sector, a 2x cap band and a 3x session cash turnover band. Resolve scarce
+    choices first, then shortest log-distance and ticker. Keep partial *initial*
+    matching visible. Subsequent gaps never cause reweighting or replacement.
+    """
+    excluded = set(groups['same_pool'] + groups['legacy_pool'])
+    for group, members in groups.items():
+        if group.startswith('tag:'):
+            excluded.update(members)
+    features = {}
+    controls = defaultdict(list)
+    for row in rows:
+        symbol = row['symbol']
+        sector, cap, amount = row.get('sector'), row.get('cap'), row.get('amount')
+        if (not sector or not _positive(cap) or not _positive(amount)
+                or not row.get('prices') or not _positive(row['prices'][-1])
+                or not row.get('volume') or not _positive(row['volume'][-1])):
+            continue
+        features[symbol] = (sector, math.log(cap), math.log(amount))
+        if symbol not in excluded:
+            controls[sector].append(symbol)
+    choices = {}
+    for s in excluded & features.keys():
+        sector, size, cash = features[s]
+        options = []
+        for target in controls[sector]:
+            _, size2, cash2 = features[target]
+            x, y = abs(size-size2), abs(cash-cash2)
+            if x <= math.log(2)+1e-12 and y <= math.log(3)+1e-12:
+                options.append((x+y, target))
+        choices[s] = sorted(options)
+    output = {}
+    for key, members in groups.items():
+        if key not in CONTROL_GROUPS and not key.startswith('tag:'):
+            continue
+        chosen = output[key] = {}
+        used = set()
+        for s in sorted(members, key=lambda s: (len(choices.get(s, ())), s)):
+            for _, target in choices.get(s, ()):
+                if target not in used:
+                    chosen[s] = target
+                    used.add(target)
+                    break
+    return output
+
+
+def _suspect_paths(symbols, daily):
+    """Quarantine abrupt unadjusted price ratios. This is not a split/dividend adjustment.
+
+    Compare consecutive available observations during the holding period.
+    Missing intermediate dates still preclude path risk, as in the original book.
+    """
+    flagged = set()
+    for symbol in symbols:
+        previous = daily[0]['prices'][symbol]
+        for item in daily[1:]:
+            value = item['prices'].get(symbol) if item else None
+            if value is None:
+                continue
+            if not _positive(value) or not .55 < value/previous < 1.8:
+                flagged.add(symbol)
+                break
+            previous = value
+    return flagged
 
 
 def compare(snapshot, entry, exit_prices):
@@ -89,6 +174,7 @@ def compare(snapshot, entry, exit_prices):
     g = _groups(snapshot)
     members = set(g['same_pool'] + g['reference'])
     available = {s for s in members if _positive(entry.get(s)) and _positive(exit_prices.get(s))}
+    available -= _suspect_paths(available, [{'prices':entry}, {'prices':exit_prices}])
     result = dict(valid=False, expected=len(members), available=len(available))
     if g['steady'] and g['reference'] and set(g['steady'] + g['reference']) <= available:
         result['valid'] = True
@@ -143,8 +229,10 @@ def _compact(book):
             gaps[s] = 'zero_volume' if row['volume'] and row['volume'][-1] == 0 else 'volume_missing'
         else:
             closes[s] = row['prices'][-1]
-    return dict(version=book['version'], generated_at=book['generated_at'], market=data['market'],
-                session_date=data['session_date'], groups=_groups(book), prices=closes, gaps=gaps)
+    record = dict(version=book['version'], generated_at=book['generated_at'], market=data['market'],
+                  session_date=data['session_date'], groups=_groups(book), prices=closes, gaps=gaps)
+    record.update(_pick(data, ('methods_revision', 'controls', 'control_method')))
+    return record
 
 
 def _read(path):
@@ -197,8 +285,12 @@ def _track(folder, m, end, panel, days, now):
         # prioritize displayed portfolios and tags over benchmark-only members.
         due = age == 1 or age-1 in HORIZONS
         for group, members in old['groups'].items():
-            order = (not due, group in ('same_pool', 'legacy_pool'))
+            order = (not due, int(group in ('same_pool', 'legacy_pool')))
             for s in members:
+                priority[s] = min(priority.get(s, order), order)
+        for pairs in old.get('controls', {}).values():
+            order = (not due, 2)
+            for s in pairs.values():
                 priority[s] = min(priority.get(s, order), order)
     missing = priority.keys() - today['prices'].keys()
     ordered = sorted(missing, key=lambda s: (priority[s], s))
@@ -241,7 +333,7 @@ def _path_risk(assets, daily):
     mae = drawdown = 0.0
     entry = daily[0]['prices']
     for record in daily[1:]:
-        if not record or not assets <= record['prices'].keys():
+        if not record or any(not _positive(record['prices'].get(s)) for s in assets):
             return None
         nav = fmean(record['prices'][s] / entry[s] for s in assets)
         peak = max(peak, nav)
@@ -250,31 +342,59 @@ def _path_risk(assets, daily):
     return (100*mae, 100*drawdown)
 
 
-def _summarize(rows, costs):
+def _net(values, costs):
+    return {str(c): _average([v-c/100 for v in values]) for c in costs}
+
+
+def _summarize(rows, costs, *, split=True):
     """No mixing partial portfolios, unpaired benchmarks or incomplete drawdown paths."""
     matched = [r for r in rows if r['gross'] is not None]
     realized = [r['gross'] for r in matched]
     risks = [r['risk'] for r in matched if r['risk'] is not None]
-    independent = []
-    for r in matched:
-        if not independent or independent[-1]['exit'] <= r['entry']:
-            independent.append(r)
+    # Reserve dates before checking any future price. Missing exits must not
+    # move an overlapping signal into the preselected calendar.
+    scheduled = []
+    for r in rows:
+        if not scheduled or scheduled[-1]['exit'] <= r['entry']:
+            scheduled.append(r)
+    independent = [r for r in scheduled if r['gross'] is not None]
     result = dict(
         complete=len(matched), incomplete=len(rows) - len(matched),
         observations=sum(r['n'] for r in rows), priced=sum(r['priced'] for r in rows),
         gaps=dict(sum((r['gaps'] for r in rows), Counter())),
         mean_return_pct=_average(realized),
+        non_overlapping_scheduled=len(scheduled),
         non_overlapping=len(independent),
         non_overlapping_mean_pct=_average([r['gross'] for r in independent]),
-        net_scenarios_pct={str(c): _average([v-c/100 for v in realized]) for c in costs},
+        non_overlapping_net_scenarios_pct=_net([r['gross'] for r in independent], costs),
+        net_scenarios_pct=_net(realized, costs),
+        suspect_price_paths=sum(r['gaps'][SUSPECT] for r in rows),
+        matched_members=sum(r['matched_n'] for r in rows),
+        match_eligible_members=sum(r['n'] for r in rows if r['control_method']==CONTROL_METHOD),
+        control_suspect_price_paths=sum(r['control_suspects'] for r in rows),
         complete_paths=len(risks),
         worst_mae_pct=_round(min((x[0] for x in risks), default=None)),
         worst_drawdown_pct=_round(min((x[1] for x in risks), default=None)),
     )
-    for name in ('same_pool', 'reference'):
-        diff = [r['gross']-r[name] for r in matched if r[name] is not None]
-        result[name+'_pairs'] = len(diff)
-        result[name+'_excess_pp'] = _average(diff)
+    for prefix, samples in (('',matched), ('non_overlapping_',independent)):
+        # Compare each benchmark on the very same dates as the strategy. Costs
+        # are round trips on the strategy only; all excess fields are gross.
+        for name in ('same_pool', 'reference'):
+            diff = [r['gross']-r[name] for r in samples if r[name] is not None]
+            result[prefix+name+'_pairs'] = len(diff)
+            result[prefix+name+'_excess_pp'] = _average(diff)
+    # The fully priced matched subset may survive a gap in an unmatched stock.
+    # Use the identical calendar, with an independent completeness check.
+    for prefix, samples in (('',rows), ('non_overlapping_',scheduled)):
+        diff = [r['matched_spread'] for r in samples if r['matched_spread'] is not None]
+        result[prefix+'matched_control_pairs'] = len(diff)
+        result[prefix+'matched_control_excess_pp'] = _average(diff)
+    if split:
+        by_revision = defaultdict(list)
+        for row in rows:
+            by_revision[row['revision']].append(row)
+        result['by_revision'] = {key:_summarize(subset,costs,split=False)
+                                 for key,subset in by_revision.items()}
     return result
 
 
@@ -295,7 +415,12 @@ def _evaluate(panel, days, m, horizon, costs):
         groups = record['groups']
         entries, exits = daily[0] or {}, daily[-1] or {}
         a, b = entries.get('prices', {}), exits.get('prices', {})
-        priced = a.keys() & b.keys()
+        controls = record.get('controls', {}) if record.get('control_method')==CONTROL_METHOD else {}
+        relevant = {s for members in groups.values() for s in members}
+        relevant.update(s for pairs in controls.values() for s in pairs.values())
+        priced = {s for s in relevant if _positive(a.get(s)) and _positive(b.get(s))}
+        suspect = _suspect_paths(priced,daily)
+        priced -= suspect
         returns = {k: fmean(100*(b[s]/a[s]-1) for s in v) if v and priced.issuperset(v) else None
                    for k, v in groups.items()}
         if not groups['steady'] or not groups['reference']:
@@ -310,14 +435,26 @@ def _evaluate(panel, days, m, horizon, costs):
                 continue
             missing = set(members) - priced
             gaps = Counter()
+            if missing & suspect:
+                gaps[SUSPECT] = len(missing & suspect)
             for label, book, quote in (('entry', entries, a), ('exit', exits, b)):
-                for s in missing - quote.keys():
+                for s in missing - suspect:
+                    if _positive(quote.get(s)):
+                        continue
                     reason = book.get('gaps', {}).get(s, 'not_tracked' if book else 'session_missing')
                     gaps[f'{label}:{reason}'] += 1
             key = frozenset(members)
             if not missing and key not in risk:
                 risk[key] = _path_risk(key, daily)
+            matches = controls.get(k, {})
+            control_names = set(matches.values())
+            spread = None
+            if matches and matches.keys() <= priced and control_names <= priced:
+                spread = fmean(100*(b[s]/a[s]-b[other]/a[other]) for s,other in matches.items())
             grouped[k].append(dict(entry=start, exit=finish, n=len(members), priced=len(members)-len(missing),
+                                   revision=str(record.get('methods_revision') or 'legacy'),
+                                   control_method=record.get('control_method'), matched_n=len(matches),
+                                   matched_spread=spread, control_suspects=len(control_names & suspect),
                                    gaps=gaps, risk=risk.get(key), gross=returns[k], same_pool=returns['same_pool'],
                                    reference=returns['reference']))
     return dict(horizon=horizon, stored=len(panel), complete=len(paired), incomplete=incomplete,
@@ -325,6 +462,7 @@ def _evaluate(panel, days, m, horizon, costs):
                 full_pool=sum(row['same_pool'] is not None for row in paired),
                 mean_return_pct={k: _average([r[k] for r in paired]) if all(r[k] is not None for r in paired)
                                  else None for k in ('steady', 'reference', 'same_pool')},
+                control_method=CONTROL_METHOD,
                 groups={k: _summarize(rows, costs) for k, rows in grouped.items()})
 
 
@@ -358,7 +496,8 @@ def refresh_metrics(folder, market, end, *, now=None):
         days = _calendar(panel, market)
         _track(folder, market, end, panel, days, now or datetime.now(BJT))
         results = _research(panel, days, market, COST_BPS)
-        ui = [{k: v for k, v in row.items() if k != 'groups'} for row in results if row['horizon'] in (5, 20)]
+        ui = [{k: v for k, v in row.items() if k not in ('groups','control_method')}
+              for row in results if row['horizon'] in (5, 20)]
         stats = dict(session_date=str(end), version=VERSION, schema=SCHEMA, results=ui,
                      generated_at=(now or datetime.now(BJT)).isoformat(),
                      tracking=panel.get(end, {}).get('tracking'), research_results=results)

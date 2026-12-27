@@ -134,14 +134,25 @@ def us_counters(symbols):
     return counters
 
 
+def closed_quote(quote,market,end,*,confirmed_daily=False):
+    """HK auction stamps can precede the end of the closing window by two minutes."""
+    try:
+        stamp=datetime.fromisoformat(quote.get('timestamp',''))
+    except (ValueError,TypeError):
+        return False
+    if stamp.tzinfo:
+        stamp=stamp.astimezone(ZoneInfo('America/New_York') if market=='US' else BJT)
+    if stamp.date()!=end or not trading(market,end) or (quote.get('volume') or 0)<=0:
+        return False
+    if market=='US':
+        return stamp.time()>=us_close_at(end).time()
+    boundary=900 if market=='CN' else (12 if end in HALF else 16)*60+(8 if confirmed_daily else 10)
+    return stamp.hour*60+stamp.minute>=boundary
+
+
 def extend(old, quote, market, end):
     """Append only a completed session with continuity to the previous close."""
-    stamp=datetime.fromisoformat(quote['timestamp'])
-    if stamp.date()!=end or not trading(market,end):
-        return None
-    boundary=us_close_at(end).time() if market=='US' else datetime.strptime(
-        '15:00' if market=='CN' else '12:10' if end in HALF else '16:10','%H:%M').time()
-    if stamp.time()<boundary or (quote.get('volume') or 0)<=0:
+    if not closed_quote(quote,market,end):
         return None
     if not math.isclose(quote.get('prev_close') or 0,old['prices'][-1],rel_tol=.0001):
         return None
@@ -208,6 +219,8 @@ def gather(root,m,end,previous=None):
     def get(s):
         try:
             q=quotes[s]
+            if not closed_quote(q,m,end,confirmed_daily=True):
+                return 'not_closed',None
             cached=extend(prior[s],q,m,end) if s in prior else None
             if cached:
                 prices,volume=cached
@@ -221,7 +234,10 @@ def gather(root,m,end,previous=None):
                 if any(d not in points for d in days):
                     return 'incomplete',None
                 prices,volume=[points[d][0] for d in days],[points[d][1] for d in days]
+            if m in ('CN','HK') and not math.isclose(prices[-1],q['price'],rel_tol=1e-6,abs_tol=.00001):
+                return 'amount_close_mismatch',None
             return 'valid',dict(symbol=s,name=q.get('name') or symbols[s],sector=sectors.get(s),
+                                amount_timestamp=q['timestamp'],
                                 cap=q['market_cap']/1e8,amount=q['amount'],
                                 prices=prices,volume=volume)
         except requests.HTTPError as exc:
@@ -257,7 +273,8 @@ def attach_turnover(root,data,end):
             q=cash.get((r['symbol'],str(day)))
             if q and same_close(p,q[0]):
                 observed.append(q[1]);source.append(q[2]);stamps.append(q[3])
-            elif day==end and valid(r.get('amount')):
+            elif day==end and valid(r.get('amount')) and closed_quote(
+                    {'volume':r['volume'][-1],'timestamp':r.get('amount_timestamp')},m,end,confirmed_daily=True):
                 # Today's amount was collected on the same Tencent close as the price.
                 observed.append(r['amount']);source.append('Tencent EOD')
             else:
@@ -399,6 +416,7 @@ def evidence(items,end):
 
 def rank(data, lookup, capture=None):
     rows=features(data)
+    data['control_universe']=[r['symbol'] for r in rows]
     signals=scan(data,rows)
     candidates=shortlist(data,rows)
     baseline=shortlist(data,rows,legacy=True)

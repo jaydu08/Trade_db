@@ -7,7 +7,7 @@ from modules.monitor.slow_trend import trading_value,attach_turnover,sessions
 
 class SlowCash(TestCase):
     def setUp(self):
-        self.r=dict(symbol='600519',prices=[1]*60,volume=[100]*40+[200]*20,amount=300)
+        self.r=dict(amount_timestamp='2026-12-25 15:00:01',symbol='600519',prices=[1]*60,volume=[100]*40+[200]*20,amount=300)
 
     def test_observed_and_fallback_windows_never_mixed(self):
         r=self.r
@@ -30,3 +30,16 @@ class SlowCash(TestCase):
         self.assertEqual(self.r['cash_provider'][-1],'Tencent EOD')
         self.assertIsNone(self.r['cash_observed'][1])
         self.assertEqual(trading_value(self.r),(300,2,True,False))
+
+    def test_intraday_amount_cannot_be_promoted_by_history_fallback(self):
+        from modules.monitor.slow_trend import closed_quote
+        end=date(2026,12,24)
+        q={'timestamp':'2026-12-24 10:30:00','volume':1400}
+        self.assertFalse(closed_quote(q,'HK',end,confirmed_daily=True))
+        q['timestamp']='2026-12-24 12:08:08'
+        self.assertFalse(closed_quote(q,'HK',end))
+        self.assertTrue(closed_quote(q,'HK',end,confirmed_daily=True))
+        self.r.update(amount_timestamp='2026-12-25 14:47:00')
+        with patch('modules.ingestion.session_amounts.lookup',return_value={}):
+            attach_turnover(Path('.'),dict(market='CN',rows=[self.r]),date(2026,12,25))
+        self.assertIsNone(self.r['cash_observed'][-1])
