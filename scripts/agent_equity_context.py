@@ -41,13 +41,14 @@ def frozen(root, m, end, cutoff):
     if (book['version']!=VERSION or data['market']!=m or data['session_date']!=str(end)
             or stamp.tzinfo is None or stamp>cutoff or endpoint(m,stamp)!=end):
         return None,'signal_version_session_or_cutoff_mismatch'
+    from modules.ingestion.sector_overlay import verified
     for label,source,asof in data.get('sector_map',{}).values():
         if not label:
             return None,'unverified_sector_source'
         if m=='CN':
             if source!='本地行业映射':
                 return None,'unverified_sector_source'
-        elif source not in ({'iShares ITOT'} if m=='US' else {'iShares EWH','iShares IEMG','iShares MCHI'}) or not 0<=(end-date.fromisoformat(asof)).days<=10:
+        elif not verified(m,source,asof,end):
             return None,'sector_classification_out_of_window'
     for row in data['rows']:
         if not row.get('sector'):
@@ -56,9 +57,7 @@ def frozen(root, m, end, cutoff):
             if row.get('sector_source')!='本地行业映射':
                 return None,'unverified_sector_source'
         else:
-            sources=('iShares ITOT',) if m=='US' else ('iShares EWH','iShares IEMG','iShares MCHI')
-            if (row.get('sector_source') not in sources or
-                    not 0<=(end-date.fromisoformat(row['sector_asof'])).days<=10):
+            if not verified(m,row.get('sector_source'),row.get('sector_asof'),end):
                 return None,'sector_classification_out_of_window'
     return book,None
 
@@ -251,6 +250,9 @@ def market_context(root,snapshot,m,days,now):
     slow=public_slow(book)
     capture={}
     inputs=load_panel(root,m,end,cutoff=now,frozen_history=book['data'])
+    from modules.ingestion.sector_overlay import add_labels
+    for group in ('steady','jump','swing'):
+        add_labels(slow[group],inputs[4])
     board=close_board(root,m,end,days,100,inputs,capture=capture)
     meta=board['meta'][m]
     if meta['pending']:
@@ -263,6 +265,7 @@ def market_context(root,snapshot,m,days,now):
         fields=('symbol','name','price','sector','return_20d','return_60d','return_5s',
                 'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z')
         signals.append(dict({k:hit.get(k) for k in fields},tags=[t for t in hit['tags'] if t in TAGS]))
+    add_labels(signals,inputs[4])
     history=book['data'].get('tracking',{})
     previous={}
     for sym,r in history.get('by_symbol',{}).items():
@@ -304,7 +307,7 @@ def build(root,snapshot,days,*,preview=False):
                 window='previous_trading_close' if days==1 else 'calendar_days_to_previous_open_session',
                 quality=quality,stale=any(v['stale'] for v in markets.values()),markets=markets,
                 methodology=dict(scope='Trend close equity candidates, not full market. All signed returns before display limits.',
-                    source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares.',
+                    source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares holdings, mapped Eastmoney and Yahoo equity sectors. A/H cash turnover from the existing panel, BaoStock, HKEX and unadjusted Eastmoney daily bars.',
                     price_basis='price change only; adjustment not unified. No dividend reinvestment.',
                     sector_resonance='n>=5, up>n/2 and median return > max(0,market median). UI shows first 3.',
                     peer_includes_self=True,sector_excess_pp='stock return minus full sector median in percentage points',
@@ -313,6 +316,7 @@ def build(root,snapshot,days,*,preview=False):
                     rotation='Adjacent windows, same members frozen at cutoff. Require >=5 peers, >=60% overlap. Partial coverage is not full-market breadth.',
                     relative_patterns='Up and peer P80+ against falling or resonating sector. Down and P20- in resonating sector. Defensive if loss no more than half a falling pool median. Up to five per pattern.',
                     forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=legacy steady. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified.',
+                    evidence='Supplementary iShares classifications use holdings dates. Mapped vendor industries use the matched quote session, not issuer release dates. Missing or ambiguous labels stay null. Supplemental labels never rescore an existing frozen ranking. Amount sources count both endpoints of each pair.',
                     breadth='amount_share_pct compares end sessions only across classified names with both reported amounts. Not full-window turnover. high20_breakouts uses 21 complete closes. Missing coverage is null.',
                     signals='Independent slow universe. 5s=5 completed sessions; volume_ratio=median share volume last 5 / prior 20 sessions; rank change vs previous 5 sessions. Breakout and pullback are research leads.',
                     residual_z='54 previous log returns: OLS on market and industry medians excluding self. Last 5 residuals / (sqrt(5)*daily residual sigma). No causal inference. Null if insufficient or collinear.',

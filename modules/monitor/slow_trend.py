@@ -395,11 +395,21 @@ def read_board(root, market, now):
             signals[m]=board.get('signals',[])
             jump[m]=board.get('jump',[])
             swing[m]=board.get('swing',[])
+            from modules.ingestion.sector_overlay import read, add_labels
+            labels=read(root,m,date.fromisoformat(end),now)
+            for group in (markets[m],signals[m],jump[m],swing[m]):
+                add_labels(group,labels)
             meta[m]={k:board[k] for k in ('session_date','generated_at','counts')}
-            if 'ranking_pool' not in meta[m]['counts']:
-                hist=json.loads((root/'data/slow_trend'/f'{m}.history.json').read_text())
-                if hist.get('session_date')==end and hist.get('market')==m:
-                    meta[m]['counts']['ranking_pool']=len(features(hist))
+            counts=meta[m]['counts']
+            if 'ranking_pool' not in counts or (labels and counts.get('sector_coverage',0)<counts['ranking_pool']):
+                try:
+                    hist=json.loads((root/'data/slow_trend'/f'{m}.history.json').read_text())
+                    if hist.get('session_date')==end and hist.get('market')==m:
+                        cohort=features(hist)
+                        counts['ranking_pool']=len(cohort)
+                        counts['sector_coverage']=sum(bool(r.get('sector')) or r['symbol'] in labels for r in cohort)
+                except (OSError,ValueError,KeyError,TypeError):
+                    pass
             try:
                 evaluation=json.loads((root/'data/slow_trend'/f'{m}.evaluation.json').read_text())
                 if evaluation.get('session_date')==end and evaluation.get('version')==VERSION:

@@ -15,6 +15,7 @@ from agent_market_calendar import archived_session, closed_reason, SOURCES
 from modules.market_sessions import us_last_completed, us_is_session, CALENDAR_SOURCE
 
 from generate_agent_snapshot import (NEW_YORK, SHANGHAI, classify_stock_asset, verified_hk_product,
+                                     amount_symbol, session_turnover, verified_turnover, attach_industries,
                                      epoch_iso, immutably_create, number, read_json,
                                      readonly_db, utc_naive_iso, macro_freshness)
 
@@ -116,6 +117,58 @@ def _rank(rows, limit):
             yield row
 
 
+def _amount_window(market, symbol, points, baseline, days, records, now):
+    """Keep the original bar if usable. Compare halves within a single dated source."""
+    end, last = points[-1]
+    latest, status, reason = amount_measure(last['amount'], last['source'])
+    source, checked = last['source'], utc_naive_iso(last['updated_at'])
+    code = amount_symbol(market, symbol)
+    series = defaultdict(list)
+    for day, bar in points:
+        if market in ('CN', 'HK') and day < baseline:
+            continue
+        value = number(bar['amount'])
+        if value is not None and value > 0 and bar['source'] == last['source']:
+            series[('archive', last['source'])].append((day, value))
+        if market not in ('CN', 'HK'):
+            continue
+        evidence = verified_turnover(records, code, day, number(bar['close']), now)
+        if evidence:
+            amount, provider, stamp = evidence
+            series[('supplement', provider)].append((day, amount))
+            if day == end and latest is None:
+                latest, status, reason, source, checked = amount, 'observed', None, provider, stamp
+        elif day == end and latest is None and (code, str(day)) in records:
+            reason += '; turnover evidence failed price or cutoff check'
+
+    split = end - timedelta(days=days // 2)
+    change = basis = None
+    if latest is not None and market != 'CF':
+        # A complete alternative series may explain the change even if the most
+        # recent positive archive amount was kept. Disclose its source separately.
+        for (_, provider), observations in sorted(series.items()):
+            if observations[-1][0] != end:
+                continue
+            early = [(d, v) for d, v in observations if d <= split][-3:]
+            late = [(d, v) for d, v in observations if d > split][-3:]
+            if min(len(early), len(late)) < 2:
+                continue
+            change = round((sum(v for _, v in late) / len(late) /
+                            (sum(v for _, v in early) / len(early)) - 1) * 100, 2)
+            basis = dict(early_observed_days=len(early), late_observed_days=len(late),
+                         early_dates=[str(d) for d, _ in early], late_dates=[str(d) for d, _ in late],
+                         source=provider, method='mean of up to three same-source observed bars per half')
+            break
+    result = dict(amount_latest=latest, amount_status=status, amount_missing_reason=reason,
+                  amount_source=source, amount_change_pct=change, amount_change_basis=basis,
+                  amount_change_missing_reason=None if change is not None else
+                  'latest amount unverified or insufficient comparable historical amount bars')
+    if market in ('CN', 'HK'):
+        result.update(amount_source=source if latest is not None else None,
+                      amount_source_checked_at=checked if latest is not None else None)
+    return result
+
+
 def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
     path = root / 'data/ledger.db'
     if not path.exists():
@@ -178,6 +231,12 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
             if us_is_session(day): market_sessions['US'].add(day)
             day += timedelta(days=1)
     reference = {market: max(sessions) for market, sessions in market_sessions.items() if sessions}
+    turnover = {}
+    for m in ('CN', 'HK'):
+        if market_sessions.get(m):
+            lo = reference[m] - timedelta(days=days + max(4, min(14, round(days * .1) + 3)))
+            turnover[m] = session_turnover(root, m, [d for d in market_sessions[m] if d >= lo],
+                                            {s for venue, s in seen if venue == m}, now)
     groups, health, excluded = defaultdict(list), [], defaultdict(list)
     for market in ('CN', 'HK', 'US', 'CF'):
         last = reference.get(market)
@@ -253,14 +312,8 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
             eligibility, exclusion_reason = 'non_stock_instrument', 'leveraged or inverse ETF excluded from ordinary-stock ranking'
         if market == 'CF':
             asset_type, asset_source = 'COMMODITY_FUTURE', 'Trade_db CF archive'
-        amount_latest, amount_status, amount_reason = amount_measure(latest['amount'], latest['source'])
-        amounts = [(day, number(row['amount'])) for day, row in points
-                   if number(row['amount']) and row['source'] == latest['source']]
-        early_bars = [(d, v) for d, v in amounts if d <= end - timedelta(days=days // 2)]
-        late_bars = [(d, v) for d, v in amounts if d > end - timedelta(days=days // 2)]
-        early, late = [v for _, v in early_bars], [v for _, v in late_bars]
-        amount_change = round((sum(late[-3:]) / len(late[-3:]) /
-                               (sum(early[-3:]) / len(early[-3:])) - 1) * 100, 2) if amount_latest is not None and len(early) >= 2 and len(late) >= 2 and market != 'CF' else None
+        turnover_fields = _amount_window(market, symbol, points, baseline_session, days,
+                                         turnover.get(market, {}), now)
         half = days // 2
         first_half, _ = _return(points, half)
         if first_half is not None and change is not None:
@@ -277,20 +330,12 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                    'closed-session or incomplete bars excluded; live Trend score not comparable' if ignore_score else
                    'not selected by rising-only Trend algorithm'),
                'price': number(latest['close']), 'price_adjustment': 'unknown_from_existing_archive',
-               'volume_change_pct': None, 'amount_change_pct': amount_change,
-               'amount_change_missing_reason': None if amount_change is not None else
-                    'latest amount unverified or insufficient comparable historical amount bars',
-               'amount_change_basis': ({'early_observed_days': len(early[-3:]), 'late_observed_days': len(late[-3:]),
-                                        'early_dates': [d.isoformat() for d, _ in early_bars[-3:]],
-                                        'late_dates': [d.isoformat() for d, _ in late_bars[-3:]],
-                                        'source': latest['source'], 'method': 'mean of up to three same-source observed bars per half'}
-                                       if amount_change is not None else None),
-               'amount_latest': amount_latest, 'amount_status': amount_status,
-               'amount_missing_reason': amount_reason, 'amount_source': latest['source'],
+               'volume_change_pct': None, **turnover_fields,
                'amount_currency': {'CN': 'CNY', 'HK': 'HKD', 'US': 'USD', 'CF': None}.get(market),
                'amount_unit': 'quote_currency' if market != 'CF' else None,
-               'amount_observed_at': asset_session.isoformat() if amount_latest is not None else None,
-               'amount_timestamp_basis': 'archive_session_date_only; DB updated_at is ingestion time',
+               'amount_observed_at': asset_session.isoformat() if turnover_fields['amount_latest'] is not None else None,
+               'amount_timestamp_basis': ('exchange_session_date; source_checked_at is ingestion time' if market in ('CN','HK')
+                                          else 'archive_session_date_only; DB updated_at is ingestion time'),
                'relative_strength_pct': None,
                'relative_strength_basis': 'same-market candidate median',
                'window_start_target': target_session.isoformat(),
@@ -347,6 +392,7 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                 round((recent - phases['recent_half']) - (early - phases['earlier_half']), 3)
                 if early is not None and recent is not None and all(v is not None for v in phases.values()) else None)
         output.extend(_rank(rows, 2 if rank_group == 'funds' else 8 if market != 'CF' else 6))
+    attach_industries(root,output,now)
     return output, health
 
 

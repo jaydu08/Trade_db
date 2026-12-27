@@ -78,3 +78,6 @@ Thumbs.db
 web/node_modules/
 data/institutional/
 *.log.*
+
+data/market_evidence/
+data/slow_trend/*.listed-v1.json

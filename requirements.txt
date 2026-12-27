@@ -10,6 +10,7 @@ apscheduler>=3.10.0
 
 # Data Source
 akshare>=1.12.0
+baostock==0.9.4
 pandas>=2.0.0
 numpy>=1.24.0
 # Sina public daily-series decoder; version verified on the deployed Python 3.12 runtime.

@@ -14,6 +14,39 @@ from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint, VERSI
 from modules.ingestion.institutional_factor import get_institutional_change_map
 
 
+def supplement_sectors(root,m,end,data):
+    if m not in ('HK','US'):
+        return
+    from modules.ingestion import sector_overlay
+    from modules.monitor.market_board import load_panel
+    from modules.monitor.slow_trend import equity
+    panel,_,names,_,_,_,_,_=load_panel(root,m,end)
+    prices={s:series[end][0] for s,series in panel.items()
+            if end in series and equity(s,names.get(s,''),m)}
+    prices.update({r['symbol']:r['prices'][-1] for r in data['rows'] if r.get('prices')})
+    primary=data.setdefault('sector_map',{})
+    labels=sector_overlay.refresh(root,m,end,prices,primary)
+    for s,label in labels.items():
+        primary.setdefault(s,label)
+    sector_overlay.add_labels(data['rows'],primary)
+    data['counts']['classified']=sum(bool(r.get('sector')) for r in data['rows'])
+    print(m,end,'additional industries',len(labels),flush=True)
+
+
+def supplement_amounts(root,m,end):
+    if m not in ('CN','HK'):
+        return
+    from modules.ingestion import session_amounts, turnover_fallback
+    from modules.monitor.market_board import load_panel
+    from modules.monitor.slow_trend import sessions
+    # Two batches per run at most. Revisit gaps even on a no-change close.
+    missing=set(sessions(m,end,30))-session_amounts.complete_days(root,m)
+    result=session_amounts.collect(root,m,sorted(missing,reverse=True)[:2],timeout=100)
+    panel=load_panel(root,m,end)[0]
+    extra=turnover_fallback.refresh(root,m,end,panel)
+    print(m,end,'cash turnover',result,'fallback',extra,flush=True)
+
+
 def update(folder,m):
     from modules.monitor.forward_book import refresh_metrics
     path=folder/f'{m}.json'
@@ -22,6 +55,12 @@ def update(folder,m):
     if (existing.get('session_date')==str(end) and existing.get('version')==VERSION
             and (folder/'research'/m/f'{end}.{VERSION}.json.gz').exists()):
         refresh_metrics(folder,m,end)
+        if m in ('US','HK'):
+            from modules.ingestion.sector_overlay import due
+            if due(ROOT,m,end):
+                history=json.loads((folder/f'{m}.history.json').read_text())
+                if history.get('session_date')==str(end):
+                    supplement_sectors(ROOT,m,end,history)
         return
     cache=folder/f'{m}.history.json'
     previous=json.loads(cache.read_text()) if cache.exists() else None
@@ -32,6 +71,10 @@ def update(folder,m):
     from modules.ingestion.listed_sectors import enrich, freeze_classifications
     enrich(folder,data,end)
     freeze_classifications(folder,data,end)
+    try:
+        supplement_sectors(ROOT,m,end,data)
+    except Exception:
+        traceback.print_exc()
     from modules.monitor.research_themes import enrich_clues
     enrich_clues(folder,data,end)
     from modules.monitor.equity_signals import recent
@@ -91,4 +134,10 @@ if __name__=='__main__':
             except Exception:
                 traceback.print_exc()
                 failed=True
+        # Supplemental sources must never hold up another market's board.
+        for market in ('CN','HK'):
+            try:
+                supplement_amounts(ROOT,market,endpoint(market,datetime.now(BJT)))
+            except Exception:
+                traceback.print_exc()
     sys.exit(int(failed))

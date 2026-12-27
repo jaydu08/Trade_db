@@ -6,6 +6,7 @@ import csv
 import io
 import json
 import logging
+import math
 import re
 import sqlite3
 
@@ -30,6 +31,18 @@ SECTORS = {
 }
 
 
+def priced_holding(item):
+    # A reused HK ticker can include a zero-valued holding in the former issuer.
+    # Never use that line to classify the currently traded security.
+    if 'Price' not in item:
+        return True
+    try:
+        price=float(item['Price'].replace(',',''))
+        return math.isfinite(price) and price>0
+    except (ValueError,AttributeError):
+        return False
+
+
 def parse_labels(fund, text):
     records=csv.reader(io.StringIO(text))
     if next(records)[0].lstrip('\ufeff') != FUNDS[fund][1]:
@@ -44,7 +57,7 @@ def parse_labels(fund, text):
         if len(row)!=len(fields):
             continue
         item=dict(zip(fields,row))
-        if item['Asset Class']!='Equity' or item['Sector'] not in SECTORS:
+        if not priced_holding(item) or item['Asset Class']!='Equity' or item['Sector'] not in SECTORS:
             continue
         symbol=item['Ticker'].strip()
         if fund=='ITOT':

@@ -197,6 +197,12 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
     board=read_file(slow/f'{m}.json') if cutoff is None else {}
     evidence={r['symbol']:r for r in board.get('items',[])+board.get('swing',[])+board.get('jump',[])
               if board.get('session_date')==str(end) and board.get('version')==VERSION}
+    from modules.ingestion import sector_overlay, session_amounts
+    for symbol,classification in sector_overlay.read(root,m,end,cutoff).items():
+        info.setdefault(symbol,classification)
+    if m in session_amounts.UNIT:
+        dates={end} | {period_base(m,end,n) for n in (1,3,7,14,30)}
+        session_amounts.overlay(root,m,panel,dates,cutoff,quality)
     return panel,seed,names,cap,info,tags,quality,evidence
 
 
@@ -216,7 +222,8 @@ def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
         if base not in series or not series[base][0]:
             stats['missing_base']+=1
             continue
-        last,amount,_,source=series[end]
+        last,amount,_,source=series[end][:4]
+        provider_amount,checked=(series[end][4:6] if len(series[end])>=6 else (None,None))
         points=[series[d][0] for d in sorted(series) if base<=d<=end and series[d][0]]
         if any(not .52 < b/a < 1.9 for a,b in zip(points,points[1:])):
             stats['possible_corporate_action']+=1
@@ -227,7 +234,8 @@ def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
         tag=tags[sym][1] if sym in tags and base < tags[sym][0] <=end else ''
         label,provider,observed=sectors.get(sym,(None,None,None))
         rows.append(dict(symbol=sym,name=name,price=last,price_date=str(end),
-            return_pct=round(ret,3),amount=amount,market_cap=caps.get(sym),sector=label,
+            return_pct=round(ret,3),amount=amount,amount_source=provider_amount,
+            amount_source_checked_at=checked,market_cap=caps.get(sym),sector=label,
             sector_source=provider,sector_asof=observed,
             days_on_list=visits,catalyst_tags=tag,
             source=source,base_source=series[base][3],baseline_date=str(base),

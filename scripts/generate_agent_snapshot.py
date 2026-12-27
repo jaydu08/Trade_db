@@ -392,7 +392,80 @@ def stock_snapshot(root, now):
                 limitations.append(f"{market}: 当前趋势候选池无可验证负向区间收益，stocks_down 为空；并非全市场无下跌股票")
             if not board_items:
                 limitations.append(f"{market}: {source_date} 无 TG 精选归档，正向候选来自趋势日线池")
+    attach_industries(root,up+down,now)
+    for m in ('CN','HK'):
+        pending=[row for row in up+down if row['market']==m and row['amount'] is None]
+        quotes=session_turnover(root,m,{r['session_date'] for r in pending},
+                                {r['symbol'] for r in pending},now)
+        for row in pending:
+            hit=verified_turnover(quotes,amount_symbol(m,row['symbol']),row['session_date'],row['price'],now)
+            if hit:
+                row.update(amount=hit[0],amount_unit=CURRENCY[m],amount_source=hit[1],
+                           amount_source_checked_at=hit[2],amount_observed_at=row['session_date'])
     return markets, up, down, health, limitations
+
+
+def attach_industries(root,rows,now):
+    """Use the same point-in-time evidence as the close board, without replacing existing tags."""
+    if not (root/'data/slow_trend/research').is_dir():
+        return
+    from agent_equity_context import frozen
+    from modules.ingestion import sector_overlay
+    from modules.monitor.slow_trend import endpoint,canonical,equity
+    for market in ('HK','US'):
+        end=endpoint(market,now)
+        targets=[row for row in rows if row.get('market')==market and row.get('session_date')==str(end)
+                 and not row.get('industry') and not row.get('industries')
+                 and row.get('asset_type') in ('STOCK','UNKNOWN') and not row.get('alias_conflict')]
+        if not targets:
+            continue
+        try:
+            book,_=frozen(root,market,end,now)
+        except (ValueError,TypeError,OSError,KeyError,EOFError):
+            continue
+        if not book:
+            continue
+        labels=sector_overlay.read(root,market,end,now)
+        labels.update(book['data'].get('sector_map',{}))
+        for row in targets:
+            code=canonical(str(row['symbol']),market)
+            if code in labels and equity(code,row.get('name') or '',market):
+                label,provider,stamp=labels[code]
+                if 'industries' in row:
+                    row['industries']=[label]
+                else:
+                    row['industry']=label
+                row.update(industry_source=provider,industry_asof=stamp)
+
+
+def amount_symbol(market, symbol):
+    code = str(symbol).strip()
+    return code.zfill(5) if market == 'HK' and code.isascii() and code.isdigit() else code
+
+
+def session_turnover(root, market, days, symbols, now):
+    """One read per market. Never trigger remote collection during export."""
+    if not days or not symbols or not (root / 'data/market_evidence/turnover.db').is_file():
+        return {}
+    from modules.ingestion.session_amounts import lookup
+    return lookup(root, market, days, {amount_symbol(market, s) for s in symbols}, cutoff=now)
+
+
+def verified_turnover(records, symbol, session, price, now):
+    record = records.get((symbol, str(session)))
+    if not record:
+        return None
+    from modules.ingestion.session_amounts import same_close, valid
+    close, amount, source, checked = record
+    if not valid(amount) or not same_close(close, price):
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(checked).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None or stamp > now:
+        return None
+    return amount, source, checked
 
 
 def stock_anomaly_snapshot(root, now):
@@ -480,6 +553,8 @@ def stock_anomaly_snapshot(root, now):
                                      change_pct=change, observed_at=verified_quote.get('observed_at'),
                                      source_checked_at=verified_quote.get('collected_at') or utc_naive_iso(bar['updated_at']),
                                      provider=f"TrendDailyBar:{bar['source']}", price_type='archived_latest'))
+            amounts = session_turnover(root, market, [now.date()],
+                                       {row.get('symbol') for row in rows}, now) if market in ('CN','HK') else {}
             items, contributions = [], {}
             for row in rows:
                 symbol = str(row.get('symbol') or '')
@@ -533,9 +608,27 @@ def stock_anomaly_snapshot(root, now):
                             quality='partial', stale=False,
                             missing_reason='price adjustment or exact exchange not confirmed')
                 if market in ('CN','HK'):
-                    item.update(matched_amount(market,session,row,bar,str(archive) if archive else None))
+                    # Existing quote and dated archive have priority over the supplementary feed.
+                    bar_stamp = utc_naive_iso(bar['updated_at']) if bar else None
+                    quote_stamp = utc_naive_iso(row.get('amount_source_checked_at') or row.get('source_checked_at'))
+                    if bar_stamp and datetime.fromisoformat(bar_stamp) > now:
+                        bar = None
+                    quote_row = (dict(row, amount=None, amount_missing_reason='amount_checked_after_cutoff')
+                                 if quote_stamp and datetime.fromisoformat(quote_stamp) > now else row)
+                    item.update(matched_amount(market,session,quote_row,bar,str(archive) if archive else None))
                     if bar and str(item.get('amount_source') or '').startswith('TrendDailyBar:'):
-                        item['amount_source_checked_at']=utc_naive_iso(bar['updated_at'])
+                        item['amount_source_checked_at'] = bar_stamp
+                    if item['amount'] is None:
+                        code = amount_symbol(market, symbol)
+                        evidence = verified_turnover(amounts, code, session, price, now)
+                        if evidence and (not row.get('observed_at') or str(row['observed_at'])[:10] == session):
+                            amount, provider, checked = evidence
+                            item.update(amount=amount, amount_quality='observed', amount_missing_reason=None,
+                                        amount_source=provider, amount_observed_at=session,
+                                        amount_source_checked_at=checked,
+                                        amount_basis='same-session turnover matched by market, symbol and close')
+                        elif (code, session) in amounts:
+                            item['amount_missing_reason'] += '; turnover evidence failed price, date or cutoff check'
                     item['volume']=number(row.get('volume')) if (number(row.get('volume')) or 0)>0 else None
                     if (number(row.get('turnover_rate')) or 0)>0:item['turnover_rate']=number(row['turnover_rate'])
                 items.append(item)
@@ -577,6 +670,7 @@ def stock_anomaly_snapshot(root, now):
                                      'no negative returns in eligible sample' if not negative else None),
                                  quality='partial' if enough else 'missing', stale=not enough,
                                  missing_reason=None if enough else 'independent scan incomplete or market session is not the latest completed session'))
+    attach_industries(root,up+down+relative_up+relative_down,now)
     return up, down, relative_up, relative_down, coverage
 
 

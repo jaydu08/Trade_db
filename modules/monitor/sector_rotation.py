@@ -112,6 +112,7 @@ def sector_rotation(market, panel, sectors, names, end, days):
     common = defaultdict(list)
     current, previous = [], []
     amounts=defaultdict(list)
+    sources=Counter()
     highs=defaultdict(list)
     history=sessions(market,end,21)
     for symbol, series in panel.items():
@@ -138,6 +139,8 @@ def sector_rotation(market, panel, sectors, names, end, days):
                 a,b=series[end][1],series[base][1]
                 if all(isinstance(v,(int,float)) and isfinite(v) and v>0 for v in (a,b)):
                     amounts[sector].append((a,b))
+                    for bar in (series[end],series[base]):
+                        sources[bar[4] if len(bar)>4 else 'existing_panel']+=1
             p=[series[d][0] for d in history if d in series]
             if len(p)==21 and all(p) and all(.52<y/x<1.9 for x,y in zip(p,p[1:])):
                 highs[sector].append(p[-1]>max(p[:-1]))
@@ -152,7 +155,9 @@ def sector_rotation(market, panel, sectors, names, end, days):
     amount_n=sum(map(len,amounts.values()))
     total_now=sum(x for v in amounts.values() for x,_ in v)
     total_then=sum(x for v in amounts.values() for _,x in v)
-    result['paired_amount_count']=amount_n
+    result.update(paired_amount_count=amount_n,amount_observations_by_source=dict(sources),
+                  paired_amount_eligible=sum(map(len,common.values())),
+                  amount_currency={'CN':'CNY','HK':'HKD','US':'USD'}[market])
     for row in rows:
         name=row['name']
         pairs=amounts[name]

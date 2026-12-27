@@ -41,3 +41,16 @@
 | forward_evaluation | 5、20、60 个交易日的已完成前瞻研究。无成熟样本不得填零或声称胜率。仅限截止时间前已发布的同市场同版本结果 |
 
 轮动的高点突破数需要连续 21 个收盘，成交占比比较两个窗口末日的真实成交金额在已分类可配对样本中的占比。组内至少 5 只、覆盖至少 60%，成交额还要求已分类共同样本整体有至少 60% 可配对。金额缺失不做推算。可选补充内容超过体积限制时由 omitted_for_size 记录删减项。主榜、日期和摘要校验维持原约束。
+
+## 港美行业与 A/H 成交额
+
+港美股先使用原有证券分类，再查 iShares 的 IWM、IWC、IWV、IXUS、IEFA 持仓。持仓日距当地收盘最多 10 个自然日，必须匹配挂牌市场、代码、资产类型和交易币种。有报价字段时跳过零价旧持仓。同一代码有多个有效且冲突的行业时，不用备用行业强行覆盖。
+
+剩余股票按当地交易日和收盘价核对东财分类。仅映射含义明确的类别。跨行业类别再按挂牌代码和交易所查 Yahoo Finance 的股票资料。美股两位小数与更细报价仅在按美分四舍五入相同、两个行业源一致时可用于分类。这个精度例外不用于成交额。供应商行业和基金持仓都属于研究用行业分组，不能当成发行人披露的主营收入结构。
+
+- 日报候选的 `industry`、周月股票的 `industries` 缺失时，从同一交易日的行业表补充，附 `industry_source`、`industry_asof`。明细使用 `sector_source`、`sector_asof`。行情商日期表示当次核对的行情交易日，基金日期表示持仓日。
+- 行业轮动的 `paired_amount_eligible` 是本期、上期均有收益且行业已知的共同样本数。`paired_amount_count` 为其中两端都有成交额的证券数。`amount_observations_by_source` 按两个端点分别计数，总数等于配对数的两倍。`existing_panel` 表示原行情直接记录。不要把两个端点的成交占比变化解读为期间资金净流入。
+- A 股用人民币，港股用港元。保留原有可信正数。补缺时先用 BaoStock 不复权日线和港交所主板港元日报，再查东财不复权日线。证券、交易日、币种、收盘价和截至时间都要匹配。不用成交量乘价格还原金额。周月单股成交变化只比较同一来源、两个半窗各至少两个观测日的均值，每半窗最多取末三天。
+- 来源说明见 [港交所日报](https://www.hkex.com.hk/eng/stat/smstat/dayquot/qtn.asp)、[BaoStock 日线](https://www.baostock.com/mainContent?file=stockKData.md)、[iShares IWM](https://www.ishares.com/us/products/239710/ishares-russell-2000-etf) 和 [iShares IXUS](https://www.ishares.com/us/products/244048/ishares-core-msci-total-international-stock-etf)。
+
+后台随 `scripts/update_slow_trend.py` 在收盘后采集。每轮每市场最多补两个缺少整批数据的交易日，并限量补单股缺口，滚动检查最近 30 个交易日。按交易日保存行业表，成交额库按市场、日期、代码、来源去重。原始数据仅在服务器 `data/market_evidence/` 与持仓缓存中保存。网页和导出仅读取本地数据。补充数据在实际采集后可见，旧快照、旧交易日的慢趋势评分和名单均保持原样。

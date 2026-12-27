@@ -5,6 +5,7 @@ import os
 import time
 import concurrent.futures
 from difflib import SequenceMatcher
+from pathlib import Path
 from sqlmodel import select
 from typing import List, Dict, Tuple, Optional
 
@@ -17,6 +18,7 @@ from modules.ingestion.market_cap import get_cn_market_metrics, get_hk_market_me
 from modules.ingestion.us_market_cap import get_us_market_metrics
 
 logger = logging.getLogger(__name__)
+_ROOT = Path(__file__).resolve().parents[2]
 
 class TrendService:
     EOD_SOURCES = {
@@ -742,6 +744,53 @@ class TrendService:
             return 0
 
     @staticmethod
+    def _pool_quote_amount(market: str, quote: Dict) -> float:
+        """Keep directly reported local-currency turnover, never shares or a price proxy."""
+        if market not in ('CN', 'HK'):
+            return float(quote.get("amount") or 0) if quote.get("provider") == "Tencent" else 0.0
+        from modules.ingestion.session_amounts import UNIT, valid
+        amount = quote.get("amount")
+        if not valid(amount):
+            return 0.0  # TrendDailyBar's non-null missing sentinel
+        # The Sina adapter does not certify currency or field units. It still
+        # supplies the price. Its amount can be filled from dated evidence below.
+        unit = UNIT[market]
+        if (quote.get('provider') == 'Tencent' and quote.get('currency') == unit
+                and quote.get('amount_unit', unit) == unit
+                and quote.get('amount_basis') == 'provider_reported'
+                and quote.get('amount_quality', 'observed') in ('observed', 'verified')):
+            return float(amount)
+        return 0.0
+
+    @staticmethod
+    def _fill_pool_amounts(market: str, day: dt.date, payloads: List[Dict]):
+        """Join a single local evidence batch before opening the ledger transaction."""
+        if market not in ('CN', 'HK'):
+            return
+        from modules.ingestion.session_amounts import lookup, same_close, valid
+        pending = []
+        for item in payloads:
+            if valid(item.get('amount')):
+                continue
+            symbol = item['symbol']
+            if market == 'HK' and re.fullmatch(r'[0-9]{1,5}', symbol):
+                symbol = symbol.zfill(5)
+            elif market != 'CN' or not re.fullmatch(r'[0-9]{6}', symbol):
+                continue
+            pending.append((symbol, item))
+        if not pending:
+            return
+        try:
+            evidence = lookup(_ROOT, market, [day], {s for s, _ in pending})
+        except (OSError, ValueError) as exc:
+            logger.warning("Trend pool turnover lookup failed for %s (%s)", market, type(exc).__name__)
+            return
+        for symbol, item in pending:
+            row = evidence.get((symbol, str(day)))
+            if row and same_close(item['price'], row[0]) and valid(row[1]):
+                item['amount'] = float(row[1])
+
+    @staticmethod
     def refresh_pool_daily_bars(
         markets: List[str],
         lookback_days: int = 60,
@@ -804,7 +853,7 @@ class TrendService:
                     "name": sym_map.get(sym, ""),
                     "price": price,
                     "pct_chg": float(quote.get("pct_chg", 0) or 0),
-                    "amount": float(quote.get("amount") or 0) if quote.get("provider") == "Tencent" else 0.0,
+                    "amount": TrendService._pool_quote_amount(market, quote),
                     "turnover_rate": float(quote.get("turnover_rate") or 0),
                 }
 
@@ -830,6 +879,7 @@ class TrendService:
 
             saved = 0
             if payloads:
+                TrendService._fill_pool_amounts(market, today, payloads)
                 saved = TrendService.save_daily_bars(market, payloads, source=source, us_quotes=us_quotes) or 0
 
             summary[market] = {
