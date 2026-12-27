@@ -18,7 +18,7 @@ LOG = logging.getLogger(__name__)
 HORIZONS = (5, 20, 60)
 COST_BPS = (0, 20, 50)
 MAX_EXTRA = 300  # Tencent fetch_quotes batches 100 names, up to three simultaneous requests.
-SCHEMA = 5
+SCHEMA = 6
 CONTROL_GROUPS = ('steady', 'jump', 'swing')
 CONTROL_METHOD = 'same_sector_cap2_amount3_v1'
 SUSPECT = 'path:possible_corporate_action_or_bad_quote'
@@ -361,12 +361,42 @@ def _on_time(record, m, day, entry):
     return ts.tzinfo is not None and _close(m, day) <= ts < _close(m, entry)
 
 
+_TRANSIENT = frozenset({'quote_missing', 'not_session_close', 'timestamp_invalid',
+                        'volume_missing', 'price_unverified'})
+
+
+def _due(m, end, now, tracking):
+    """The existing timer can make up to three passes in the same exchange close window."""
+    boundary = _close(m, end)
+    if (now.tzinfo is None or now.astimezone(boundary.tzinfo).date() != end
+            or not boundary <= now <= boundary + timedelta(hours=5) or not trading(m, end)):
+        return False
+    if tracking is None:
+        return True
+    try:
+        # Outcomes written before retry support represent one completed pass.
+        checked = datetime.fromisoformat(tracking['checked_at'])
+        attempts = tracking.get('attempts', 1)
+        return (checked.tzinfo is not None and boundary <= checked <= now - timedelta(minutes=15)
+                and type(attempts) is int and 1 <= attempts < 3
+                and any(tracking['gaps'].get(k, 0) > 0 for k in _TRANSIENT))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _track(folder, m, end, panel, days, now):
-    """Only the scheduled updater calls this. No historical or intraday repair."""
+    """Only the scheduled updater calls this. Never revisit an older session."""
     target = folder/'research'/m/'outcomes'/f'{end}.{VERSION}.json.gz'
-    if end not in panel or target.exists() or endpoint(m, now) != end:
+    if end not in panel:
         return
     today = panel[end]
+    prior = today.get('tracking')
+    if (not _due(m, end, now, prior) or endpoint(m, now) != end
+            or target.exists() != (prior is not None)):
+        return
+    published = datetime.fromisoformat(today['generated_at'])
+    if published.tzinfo is None or not _close(m, end) <= published <= now:
+        return
     priority = {}
     for age, d in enumerate(reversed(days[:-1][-max(HORIZONS)-1:]), 1):
         old = panel.get(d)
@@ -384,8 +414,13 @@ def _track(folder, m, end, panel, days, now):
             for s in pairs.values():
                 priority[s] = min(priority.get(s, order), order)
     missing = priority.keys() - today['prices'].keys()
-    ordered = sorted(missing, key=lambda s: (priority[s], s))
+    # The original budget and exclusions (notably suspensions and request_cap)
+    # remain fixed, even if successful names freed up slots on a second pass.
+    eligible = missing if prior is None else {s for s in missing if today['gaps'].get(s) in _TRANSIENT}
+    ordered = sorted(eligible, key=lambda s: (priority[s], s))
     requested = ordered[:MAX_EXTRA]
+    if prior is not None and not requested:
+        return
     for s in ordered[MAX_EXTRA:]:
         today['gaps'][s] = 'request_cap'
     found = {}
@@ -394,7 +429,7 @@ def _track(folder, m, end, panel, days, now):
             found = fetch_quotes(requested, m, timeout=2)
         except Exception:
             LOG.warning('Forward quote batch unavailable for %s', m, exc_info=True)
-    timestamps = {}
+    timestamps = dict((prior or {}).get('extra_timestamps', {}))
     for s in requested:
         q = found.get(s)
         reason = _quote_reason(q, s, m, end, now)
@@ -405,9 +440,23 @@ def _track(folder, m, end, panel, days, now):
             today['gaps'].pop(s, None)
             timestamps[s] = q['timestamp']
     today['tracking'] = dict(checked_at=now.isoformat(), source='Tencent', extra_timestamps=timestamps,
-                             pending=len(priority), requested=len(requested), recovered=len(timestamps),
-                             gaps=dict(Counter(today['gaps'][s] for s in missing - timestamps.keys())))
-    _first_write(target, today)
+                             attempts=1 if prior is None else prior.get('attempts', 1) + 1,
+                             pending=len(priority), requested=(prior or {}).get('requested', len(requested)),
+                             last_requested=len(requested), recovered=len(timestamps),
+                             gaps=dict(Counter(today['gaps'].get(s, 'not_tracked')
+                                               for s in missing - today['prices'].keys())))
+    if prior is None:
+        _first_write(target, today)
+        return
+    # The updater holds update.lock. Only today's outcomes sidecar may change,
+    # and the previous file remains readable if serialization or replacement fails.
+    tmp = target.with_suffix(f'.{os.getpid()}.tmp')
+    try:
+        with gzip.open(tmp, 'wt', encoding='utf8') as stream:
+            json.dump(today, stream, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _round(x):
@@ -462,6 +511,8 @@ def _summarize(rows, costs, *, split=True):
         suspect_price_paths=sum(r['gaps'][SUSPECT] for r in rows),
         matched_members=sum(r['matched_n'] for r in rows),
         match_eligible_members=sum(r['n'] for r in rows if r['control_method']==CONTROL_METHOD),
+        control_priced=sum(r['control_priced'] for r in rows),
+        control_gaps=dict(sum((r['control_gaps'] for r in rows), Counter())),
         control_suspect_price_paths=sum(r['control_suspects'] for r in rows),
         complete_paths=len(risks),
         worst_mae_pct=_round(min((x[0] for x in risks), default=None)),
@@ -520,11 +571,7 @@ def _evaluate(panel, days, m, horizon, costs):
             paired.append(returns)
         else:
             incomplete += 1
-        risk = {}
-        for k, members in groups.items():
-            if not members:
-                continue
-            missing = set(members) - priced
+        def price_gaps(missing):
             gaps = Counter()
             if missing & suspect:
                 gaps[SUSPECT] = len(missing & suspect)
@@ -534,6 +581,13 @@ def _evaluate(panel, days, m, horizon, costs):
                         continue
                     reason = book.get('gaps', {}).get(s, 'not_tracked' if book else 'session_missing')
                     gaps[f'{label}:{reason}'] += 1
+            return gaps
+
+        risk = {}
+        for k, members in groups.items():
+            if not members:
+                continue
+            missing = set(members) - priced
             key = frozenset(members)
             if not missing and key not in risk:
                 risk[key] = _path_risk(key, daily)
@@ -546,7 +600,9 @@ def _evaluate(panel, days, m, horizon, costs):
                                    revision=str(record.get('methods_revision') or 'legacy'),
                                    control_method=record.get('control_method'), matched_n=len(matches),
                                    matched_spread=spread, control_suspects=len(control_names & suspect),
-                                   gaps=gaps, risk=risk.get(key), gross=returns[k], same_pool=returns['same_pool'],
+                                   control_priced=len(control_names & priced),
+                                   control_gaps=price_gaps(control_names - priced),
+                                   gaps=price_gaps(missing), risk=risk.get(key), gross=returns[k], same_pool=returns['same_pool'],
                                    reference=returns['reference']))
     return dict(horizon=horizon, stored=len(panel), complete=len(paired), incomplete=incomplete,
                 late=late, pending=len(panel)-matured, no_pair=no_pair,
@@ -575,22 +631,34 @@ def research(folder, m, costs=COST_BPS):
 def refresh_metrics(folder, market, end, *, now=None):
     """Scheduled only. Quote failures must not invalidate the already published board."""
     path = folder/f'{market}.evaluation.json'
+    now = now or datetime.now(BJT)
     try:
         cached = json.loads(path.read_text())
-        if (cached.get('version') == VERSION and cached.get('session_date') == str(end)
-                and cached.get('schema') == SCHEMA):
-            return cached
     except (OSError, ValueError):
-        pass
+        cached = {}
     try:
+        if now.tzinfo is None or now < _close(market, end) or not trading(market, end):
+            return None
+        if (cached.get('session_date', '') > str(end)
+                or (cached.get('generated_at') and datetime.fromisoformat(cached['generated_at']) > now)):
+            return None
+        if (cached.get('version') == VERSION and cached.get('session_date') == str(end)
+                and cached.get('schema') == SCHEMA
+                and not _due(market, end, now, cached.get('tracking'))):
+            return cached
         panel = _panel(folder, market, end)
+        if end not in panel or datetime.fromisoformat(panel[end]['generated_at']) > now:
+            return None
+        checked = (panel[end].get('tracking') or {}).get('checked_at')
+        if checked and datetime.fromisoformat(checked) > now:
+            return None
         days = _calendar(panel, market)
-        _track(folder, market, end, panel, days, now or datetime.now(BJT))
+        _track(folder, market, end, panel, days, now)
         results = _research(panel, days, market, COST_BPS)
         ui = [{k: v for k, v in row.items() if k not in ('groups','control_method')}
               for row in results if row['horizon'] in (5, 20)]
         stats = dict(session_date=str(end), version=VERSION, schema=SCHEMA, results=ui,
-                     generated_at=(now or datetime.now(BJT)).isoformat(),
+                     generated_at=now.isoformat(),
                      tracking=panel.get(end, {}).get('tracking'), research_results=results)
         tmp = path.with_suffix('.tmp')
         tmp.write_text(json.dumps(stats, allow_nan=False, ensure_ascii=False))
