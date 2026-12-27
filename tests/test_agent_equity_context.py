@@ -70,6 +70,27 @@ class TestEquityContext(unittest.TestCase):
                          [r['symbol'] for r in self.board['items']])
         self.assertEqual(report['markets']['US']['quality'],'missing')
 
+    def test_v5_fields_and_tracking_scope(self):
+        path=next(self.folder.rglob('*.gz'))
+        with gzip.open(path,'rt') as f:
+            book=json.load(f)
+        book['data'].update(signals=[dict(symbol='01007',price=12,tags=['趋势回调','SECRET'],account='SECRET')],
+            classifications={'01007':dict(profile_hints=['光模块'],note='SECRET')},
+            tracking=dict(prior_sessions=['2026-12-23'],by_symbol={'01007':dict(last_signal_date='2026-12-23',
+                last_tags=['趋势回调'],signal_sessions=1,since_last_signal_pct=10,cost='SECRET')}))
+        with gzip.open(path,'wt') as f:
+            json.dump(book,f)
+        for days in (1,7,30):
+            report=ctx.build(self.root,self.parent,days)
+            self.assertNotIn('SECRET',ctx.encode(report).decode())
+            hk=report['markets']['HK']
+            self.assertEqual(hk['signals'][0]['tags'],['趋势回调'])
+            self.assertIn('jump',hk['slow_trend'])
+            self.assertIn('ex_best_pct',hk['slow_trend']['steady'][0])
+            self.assertEqual(hk['rotation']['baseline_date'],hk['baseline_date'])
+            self.assertEqual(hk['by_symbol']['01007']['business_context']['profile_hints'],['光模块'])
+            self.assertEqual(hk['signal_history']['by_symbol']['01007']['signal_sessions'],1)
+
     def test_no_lookahead_or_later_board(self):
         before=dict(self.parent,generated_at='2026-12-24T13:00:00+08:00')
         self.assertEqual(ctx.build(self.root,before,1)['markets']['HK']['quality'],'missing')

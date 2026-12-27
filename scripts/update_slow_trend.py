@@ -29,16 +29,42 @@ def update(folder,m):
         data=previous
     else:
         data=gather(ROOT,m,end,previous)
-    from modules.ingestion.listed_sectors import enrich
+    from modules.ingestion.listed_sectors import enrich, freeze_classifications
     enrich(folder,data,end)
+    freeze_classifications(folder,data,end)
+    from modules.monitor.research_themes import enrich_clues
+    enrich_clues(folder,data,end)
+    from modules.monitor.equity_signals import recent
+    try:
+        data['tracking']=recent(folder,data)
+    except (OSError,KeyError,ValueError,EOFError):
+        traceback.print_exc()
+        data['tracking']=dict(prior_sessions=[],by_symbol={},missing_reason='unreadable_prior_book')
     print(m,end,data['counts'],flush=True)
     capture=[]
-    board=rank(data,get_institutional_change_map,capture)
+    # When upgrading on an already published close, retain its actual evidence.
+    # Existing items carry dated public filings; missing items never earn a bonus.
+    carry={}
+    if (existing.get('market')==m and existing.get('session_date')==str(end)
+            and existing.get('version')=='slow-4'):
+        for row in existing.get('items',[])+existing.get('swing',[]):
+            if row.get('inst_used') and row.get('capital_signal_items'):
+                carry[row['symbol']]={'capital_signal':{'items':row['capital_signal_items'],
+                                                       'score':row.get('capital_signal_score')}}
+    def lookup(market,batch):
+        try:
+            found=get_institutional_change_map(market,batch)
+        except Exception:
+            found={}
+        return {symbol:carry.get(symbol) or found.get(symbol) or {} for symbol in batch}
+    board=rank(data,lookup,capture)
     if endpoint(m,datetime.now(BJT))!=end:
         raise ValueError('session rolled during collection')
     from modules.monitor.forward_book import freeze
     cached=cache.with_suffix('.tmp')
-    cached.write_text(json.dumps(data,ensure_ascii=False,allow_nan=False))
+    # Avoid reparsing all company hints and past signals on every web request.
+    visible={k:data[k] for k in ('market','session_date','counts','rows','sector_map')}
+    cached.write_text(json.dumps(visible,ensure_ascii=False,allow_nan=False))
     cached.replace(cache)
     tmp=path.with_suffix('.tmp')
     tmp.write_text(json.dumps(board,ensure_ascii=False,allow_nan=False))

@@ -9,6 +9,8 @@ import math
 from statistics import median
 
 from modules.monitor.market_board import VENUES, close_board, load_panel, pct, period_base
+from modules.monitor.sector_rotation import sector_rotation
+from modules.monitor.equity_signals import TAGS
 from modules.monitor.slow_trend import BJT, VERSION, canonical, endpoint, equity, shortlist
 
 ROOT_PATH = 'agent/v1/equity_context'
@@ -16,7 +18,7 @@ FOLDERS = {1:'history', 7:'weekly', 30:'monthly'}
 PERIODS = {1:'daily', 7:'weekly', 30:'monthly'}
 MAX_DETAIL = 600_000
 LOG = logging.getLogger(__name__)
-GUIDE = ('按市场和证券代码读取 by_symbol。先看行业共振及上涨家数，再比较个股相对同行的超额百分点和慢趋势分组。'
+GUIDE = ('按市场查 rotation 同成分行业变化、signals 和 signal_history，结合 by_symbol 同行超额及 slow_trend 稳步、跳涨、高波动三组。'
          '同行超额只是相对表现，不能单独归因为公司事件。行业、样本或起止日不齐时不要推断。')
 
 
@@ -39,6 +41,14 @@ def frozen(root, m, end, cutoff):
     if (book['version']!=VERSION or data['market']!=m or data['session_date']!=str(end)
             or stamp.tzinfo is None or stamp>cutoff or endpoint(m,stamp)!=end):
         return None,'signal_version_session_or_cutoff_mismatch'
+    for label,source,asof in data.get('sector_map',{}).values():
+        if not label:
+            return None,'unverified_sector_source'
+        if m=='CN':
+            if source!='本地行业映射':
+                return None,'unverified_sector_source'
+        elif source not in ({'iShares ITOT'} if m=='US' else {'iShares EWH','iShares IEMG','iShares MCHI'}) or not 0<=(end-date.fromisoformat(asof)).days<=10:
+            return None,'sector_classification_out_of_window'
     for row in data['rows']:
         if not row.get('sector'):
             continue
@@ -56,7 +66,7 @@ def frozen(root, m, end, cutoff):
 def public_slow(book):
     # Reconstruct explanatory fields from the exact frozen inputs. Never enrich again.
     rows={r['symbol']:r for r in shortlist(book['data'])}
-    groups={'steady':[], 'swing':[]}
+    groups={'steady':[], 'jump':[], 'swing':[]}
     seen=set()
     totals=dict.fromkeys(groups,0)
     for item in book['candidates']:
@@ -69,7 +79,7 @@ def public_slow(book):
         if totals[group]>10:
             continue
         proof=item.get('institution_evidence')
-        flags=[x for x in item['flags'] if x in ('深回撤','高波动','集中急涨')]
+        flags=[x for x in item['flags'] if x in ('深回撤','高波动','集中急涨','单日主导')]
         groups[group].append(dict(
             rank=totals[group],symbol=symbol,name=r['name'][:64],sector=r.get('sector'),
             trend_score=item['trend_score'],overall_rank=item['score_rank'],risk_flags=flags,
@@ -78,6 +88,8 @@ def public_slow(book):
             industry_percentile=r.get('industry_percentile'),peer_count=r['peer_count'],
             liquidity_percentile=r['liquidity_percentile'],above_ma20_sessions=r['above_days'],
             max_drawdown_40_sessions_pct=round(100*r['drawdown'],2),
+            ex_best_pct=round(r['ex_best_pct'],2),best_day_pct=round(r['best_day_pct'],2),
+            positive_weeks=r['positive_weeks'],legacy_rank=item.get('legacy_rank'),
             institution_scored=bool(proof),
             institution_asof=str(date.fromisoformat(proof['asof'])) if proof else None))
     return dict(version=VERSION,session_date=book['data']['session_date'],
@@ -125,7 +137,7 @@ def report_link(matches,row):
     return 'aligned'
 
 
-def describe(rows, groups, waves, m, snapshot, end, base, days, slow, displayed):
+def describe(rows, groups, waves, m, snapshot, end, base, days, slow, displayed, data):
     market_median=median(x['return_pct'] for x in rows)
     labels={k:sorted(v) for k,v in groups.items()}
     sectors={}
@@ -142,7 +154,8 @@ def describe(rows, groups, waves, m, snapshot, end, base, days, slow, displayed)
             s=canonical(str(item['symbol']),m)
             if equity(s,'',m):
                 keep.add(s)
-    for group in ('steady','swing'):
+    keep.update(s['symbol'] for s in data.get('signals',[]))
+    for group in ('steady','jump','swing'):
         keep.update(r['symbol'] for r in slow[group])
     enriched={}
     for row in rows:
@@ -160,21 +173,71 @@ def describe(rows, groups, waves, m, snapshot, end, base, days, slow, displayed)
             resonance=name in active if comparable else None,
             report_match=report_link(wanted.get(symbol),row),
             missing_reason=None if comparable else 'insufficient_peers' if name else 'unclassified')
+        position=enriched[symbol]['sector_percentile']
+        clues=[]
+        if comparable:
+            if position>=80 and ret>0 and median(peers)<0:
+                clues.append('逆行业走强')
+            if position>=80 and ret>0 and name in active:
+                clues.append('共振领涨')
+            if position<=20 and ret<0 and name in active:
+                clues.append('共振掉队')
+        if market_median<0 and ret<=0 and ret>market_median and ret>=market_median/2:
+            clues.append('弱市抗跌')
+        if clues:
+            enriched[symbol]['relative_patterns']=clues
     eligible=[s for s,x in enriched.items() if x['sector_excess_pp'] is not None]
     def top(sign):
         return sorted((s for s in eligible if sign*enriched[s]['sector_excess_pp']>0),
                       key=lambda s:(-sign*enriched[s]['sector_excess_pp'],s))[:10]
     leaders,laggards=top(1),top(-1)
     keep.update(leaders+laggards)
+    patterns={}
+    for tag in ('逆行业走强','共振领涨','共振掉队','弱市抗跌'):
+        subset=[s for s,x in enriched.items() if tag in x.get('relative_patterns',[])]
+        metric='market_excess_pp' if tag=='弱市抗跌' else 'sector_excess_pp'
+        patterns[tag]=sorted(subset,key=lambda s:(-abs(enriched[s][metric]),s))[:5]
+        keep.update(patterns[tag])
     absent=dict(return_pct=None,sector_excess_pp=None,sector_percentile=None,
                 resonance=None,report_match='unavailable',missing_reason='not_in_aligned_close_pool')
-    return dict(sector_statistics=sectors,sector_resonance=waves,
+    for symbol in keep:
+        if symbol not in enriched:
+            enriched[symbol]=dict(absent)
+        clue=data.get('classifications',{}).get(symbol)
+        if clue:
+            enriched[symbol]['business_context']={k:clue[k] for k in (
+                'subindustry','subindustry_source','industry_labels','themes','theme_sources',
+                'profile_hints','profile_updated','reference_asset','kind') if clue.get(k)}
+    return dict(sector_statistics=sectors,sector_resonance=waves,relative_patterns=patterns,
                 peer_comparable=len(eligible),peer_leaders=leaders,peer_laggards=laggards,
                 by_symbol={s:enriched.get(s,absent) for s in sorted(keep)})
 
 def missing(m,end,base,reason):
     return dict(market=m,session_date=str(end),baseline_date=str(base),quality='missing',
                 stale=True,missing_reason=reason,sector_resonance=None,by_symbol=None,slow_trend=None)
+
+
+def evaluation(root,m,end,cutoff):
+    path=root/'data/slow_trend'/f'{m}.evaluation.json'
+    try:
+        doc=json.loads(path.read_text())
+        if (doc.get('version')!=VERSION or doc.get('session_date')!=str(end)
+                or datetime.fromisoformat(doc['generated_at'])>cutoff):
+            return None
+        observations=[]
+        for row in doc['research_results']:
+            if row['horizon'] not in (5,20,60):
+                continue
+            result={k:row[k] for k in ('horizon','complete','incomplete','late','pending','mean_return_pct')}
+            result['groups']={g:{k:stats[k] for k in ('complete','incomplete','non_overlapping',
+                'non_overlapping_mean_pct','same_pool_pairs','same_pool_excess_pp','reference_pairs',
+                'reference_excess_pp','worst_drawdown_pct','worst_mae_pct','complete_paths','net_scenarios_pct')}
+                for g,stats in row['groups'].items() if g in ('steady','jump','swing','reference')
+                or g in {'tag:'+t for t in TAGS}}
+            observations.append(result)
+        return dict(asof=doc['generated_at'],windows=observations)
+    except (ValueError,TypeError,OSError,KeyError,AttributeError):
+        return None
 
 
 def market_context(root,snapshot,m,days,now):
@@ -193,7 +256,22 @@ def market_context(root,snapshot,m,days,now):
     if meta['pending']:
         return dict(missing(m,end,base,'insufficient_aligned_closes'),slow_trend=slow,quality='partial')
     detail=describe(**capture,m=m,snapshot=snapshot,end=end,base=base,days=days,slow=slow,
-                    displayed=board['markets'][m])
+                    displayed=board['markets'][m],data=book['data'])
+    rotation=sector_rotation(m,inputs[0],inputs[4],inputs[2],end,days)
+    signals=[]
+    for hit in book['data'].get('signals',[]):
+        fields=('symbol','name','price','sector','return_20d','return_60d','return_5s',
+                'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z')
+        signals.append(dict({k:hit.get(k) for k in fields},tags=[t for t in hit['tags'] if t in TAGS]))
+    history=book['data'].get('tracking',{})
+    previous={}
+    for sym,r in history.get('by_symbol',{}).items():
+        if r['last_signal_date']>=str(end):
+            continue
+        previous[sym]={k:r[k] for k in ('last_signal_date','last_tags','signal_sessions','since_last_signal_pct')}
+    detail.update(rotation=rotation,signals=signals,forward_evaluation=evaluation(root,m,end,now),signal_history=dict(
+        prior_sessions=history.get('prior_sessions',[]),lookback_sessions=history.get('lookback_sessions',20),
+        missing_reason=history.get('missing_reason'),by_symbol=previous))
     partial=detail['peer_comparable']<meta['counts']['valid']
     return dict(market=m,session_date=str(end),baseline_date=str(base),stale=False,
                 quality='partial' if partial else 'ok',
@@ -218,7 +296,7 @@ def build(root,snapshot,days,*,preview=False):
             markets[m]=missing(m,end,period_base(m,end,days),'invalid_or_unavailable_inputs')
     states={r['quality'] for r in markets.values()}
     quality=next(iter(states)) if len(states)==1 else 'partial'
-    return dict(schema_version='1.0',snapshot_id='equity-'+snapshot['snapshot_id'],
+    return dict(schema_version='1.1',snapshot_id='equity-'+snapshot['snapshot_id'],
                 parent_snapshot_id=None if preview else snapshot['snapshot_id'],
                 generated_at=snapshot['generated_at'],archive_date=snapshot['archive_date'],
                 run_kind='standalone_preview' if preview else snapshot.get('run_kind','scheduled'),
@@ -232,6 +310,15 @@ def build(root,snapshot,days,*,preview=False):
                     peer_includes_self=True,sector_excess_pp='stock return minus full sector median in percentage points',
                     sector_percentile='within-sector midrank 0..100, including flat and negative returns',
                     slow_trend='Latest frozen UI groups, max 10 each. 20/60 calendar days regardless of report period. MA and drawdown use trading sessions.',
+                    rotation='Adjacent windows, same members frozen at cutoff. Require >=5 peers, >=60% overlap. Partial coverage is not full-market breadth.',
+                    relative_patterns='Up and peer P80+ against falling or resonating sector. Down and P20- in resonating sector. Defensive if loss no more than half a falling pool median. Up to five per pattern.',
+                    forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=legacy steady. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified.',
+                    breadth='amount_share_pct compares end sessions only across classified names with both reported amounts. Not full-window turnover. high20_breakouts uses 21 complete closes. Missing coverage is null.',
+                    signals='Independent slow universe. 5s=5 completed sessions; volume_ratio=median share volume last 5 / prior 20 sessions; rank change vs previous 5 sessions. Breakout and pullback are research leads.',
+                    residual_z='54 previous log returns: OLS on market and industry medians excluding self. Last 5 residuals / (sqrt(5)*daily residual sigma). No causal inference. Null if insufficient or collinear.',
+                    signal_history='Past observed tags within last 20 completed sessions for still-covered names. Price change since latest signal close, no claim of tradable performance. No prior observations means unknown.',
+                    business_context='Dated labels and public filings. Profile hints are keyword matches from historical descriptions, not verified sectors or current catalysts.',
+                    path='Jump if ex_best_pct (20 calendar day compounded return without largest daily gain) < half full return, swing takes priority. positive_weeks counts 4 disjoint five-session blocks.',
                     industry_percentile='slow signal only: mean of 20d and 60d peer percentiles, not the report window',
                     by_symbol='UI rising top 100, matched report & focus symbols, displayed slow groups and signed peer extremes. Null does not imply zero.',
                     join='market + canonical listed symbol + session. Only report_match=aligned may describe the parent return. Other rows are independent close comparisons.',
@@ -245,7 +332,11 @@ def compact(market):
     slow=market['slow_trend']
     summary={k:market[k] for k in ('session_date','baseline_date','valid','classified','peer_comparable')}
     summary['sector_resonance']=market['sector_resonance'][:3]
-    summary['slow_trend']={g:[r['symbol'] for r in slow[g][:3]] for g in ('steady','swing')}
+    summary['slow_trend']={g:[r['symbol'] for r in slow[g][:3]] for g in ('steady','jump','swing') if g in slow}
+    if 'rotation' in market:
+        summary['rotation']=[dict(name=r['name'],state=r['state']) for r in market['rotation']['groups']
+                             if r['state'] not in ('样本不足','未共振')][:3]
+        summary['signal_counts']={tag:sum(tag in r['tags'] for r in market.get('signals',[])) for tag in TAGS}
     summary['peer_leaders']={s:market['by_symbol'][s]['sector_excess_pp'] for s in market['peer_leaders'][:3]}
     summary['peer_laggards']={s:market['by_symbol'][s]['sector_excess_pp'] for s in market['peer_laggards'][:3]}
     return summary
@@ -259,6 +350,37 @@ def _reference(detail,days):
     return raw,link
 
 
+def bound_detail(detail):
+    # Trim only optional enrichments in deterministic order. Never truncate parent-linked ranks.
+    omitted=[]
+    for opt in ('history_outside_report','extra_profiles','thin_rotation','history','business_context'):
+        if len(encode(detail))<=MAX_DETAIL:
+            return
+        for v in detail['markets'].values():
+            by=v.get('by_symbol') or {}
+            history=v.get('signal_history',{})
+            if opt=='history_outside_report' and history:
+                history['by_symbol']={k:r for k,r in history['by_symbol'].items() if k in by}
+            if opt=='extra_profiles':
+                for row in by.values():
+                    ctx=row.get('business_context',{})
+                    for k in ('theme_sources','industry_labels'):
+                        if not ctx.get('reference_asset'):
+                            ctx.pop(k,None)
+            if opt=='thin_rotation' and v.get('rotation'):
+                rot=v['rotation']
+                rot['groups']=[r for r in rot['groups'] if r['quality']=='ok']
+            if opt=='history':
+                v.pop('signal_history',None)
+            if opt=='business_context':
+                for row in by.values():
+                    row.pop('business_context',None)
+        omitted.append(opt)
+        detail['omitted_for_size']=omitted
+    if len(encode(detail))>MAX_DETAIL:
+        raise ValueError('equity context exceeds bounded size')
+
+
 def pack(root,output,snapshot,days,limit):
     """Write a linked public supplement before the parent is frozen."""
     from generate_agent_snapshot import atomically_write
@@ -269,8 +391,7 @@ def pack(root,output,snapshot,days,limit):
     if (output/FOLDERS[days]/(snapshot['archive_date']+'.json')).exists():
         raise ValueError('refusing to replace frozen equity context')
     detail=build(root,snapshot,days)
-    if len(encode(detail))>MAX_DETAIL:
-        raise ValueError('equity context exceeds bounded size')
+    bound_detail(detail)
     summary={m:compact(v) for m,v in detail['markets'].items()}
     rich=dict(markets=summary,research_instructions=GUIDE,
               peer_leader_unit='sector_excess_pp',slow_window='20/60 calendar days')
@@ -311,7 +432,11 @@ def pack(root,output,snapshot,days,limit):
     else:
         raise ValueError('snapshot exceeds byte budget after splitting public supplements')
     if len(raw)>MAX_DETAIL:
-        raise ValueError('equity context exceeds bounded size')
+        bound_detail(detail)
+        raw,ref=_reference(detail,days)
+        data=fit(fields)
+        if len(data)>limit:
+            raise ValueError('snapshot exceeds byte budget')
     # Precondition: generate() checked that the parent archive does not exist.
     # The publisher holds the writer lock. Retry can replace an unpublished orphan only.
     atomically_write(output/ref['path'].removeprefix('agent/v1/'),raw)
@@ -368,6 +493,7 @@ def previews(root,output,now):
                         snapshot_id=f'preview-{period}-{day}-{int(now.timestamp())}',
                         session_date={m:str(endpoint(m,now)) for m in VENUES})
             payload=build(root,parent,days,preview=True)
+            bound_detail(payload)
             raw=encode(payload)
             if payload['stale'] or len(raw)>MAX_DETAIL:
                 raise ValueError('preview incomplete')

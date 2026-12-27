@@ -160,6 +160,7 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
     slow=root/'data/slow_trend'
     hist=read_file(slow/f'{m}.history.json') if cutoff is None else (frozen_history or {})
     if hist.get('session_date')==str(end) and hist.get('market')==m:
+        info.update(hist.get('sector_map',{}))
         dates=sessions(m,end,60)
         for row in hist.get('rows',[]):
             if not valid_row(row) or not row.get('symbol'):
@@ -167,9 +168,13 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
             k=row['symbol']
             names[k]=row.get('name') or names.get(k,'')
             cap[k]=row.get('cap')
-            info[k]=(row.get('sector'),row.get('sector_source'),row.get('sector_asof'))
+            if row.get('sector'):
+                info[k]=(row['sector'],row.get('sector_source'),row.get('sector_asof'))
             for d,p in zip(dates,row['prices'],strict=True):
                 amount=row.get('amount') if d==end else None
+                prior_bar=panel[k].get(d)
+                if d!=end and prior_bar and prior_bar[0] and math.isclose(p,prior_bar[0],rel_tol=.0001):
+                    amount=prior_bar[1]
                 panel[k][d]=(p,amount if isinstance(amount,(int,float)) and math.isfinite(amount) and amount>0 else None,6,'Tencent EOD')
     long=read_file(slow/f'{m}.long.json') if cutoff is None else {}
     if long.get('session_date')==str(end):
@@ -190,7 +195,7 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
                 if day:
                     panel[k].setdefault(day,(value,None,0,'Yahoo close'))
     board=read_file(slow/f'{m}.json') if cutoff is None else {}
-    evidence={r['symbol']:r for r in board.get('items',[])+board.get('swing',[])
+    evidence={r['symbol']:r for r in board.get('items',[])+board.get('swing',[])+board.get('jump',[])
               if board.get('session_date')==str(end) and board.get('version')==VERSION}
     return panel,seed,names,cap,info,tags,quality,evidence
 
@@ -303,6 +308,9 @@ def board(root,m,days,limit,now):
         if key not in CACHE or current-CACHE[key][0]>=180:
             inputs=load_panel(root,m,end)
             boards={n:close_board(root,m,end,n,200,inputs) for n in WINDOWS}
+            from modules.monitor.sector_rotation import sector_rotation
+            for n in (3,7,14,30):
+                boards[n]['meta'][m]['rotation']=sector_rotation(m,inputs[0],inputs[4],inputs[2],end,n)
             if root == ROOT:
                 try:
                     cached_signals(m,boards)

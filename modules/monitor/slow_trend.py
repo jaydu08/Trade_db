@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from modules.monitor.equity_signals import robust_path, scan
 from modules.ingestion.tencent_quote import fetch_quotes, quote_code
 from modules.market_sessions import us_ticker
 from modules.market_sessions import us_last_completed, us_is_session, us_close_at, HK_HALF_DAYS
@@ -22,7 +23,7 @@ from scripts.agent_market_calendar import closed_reason
 
 BJT = ZoneInfo("Asia/Shanghai")
 TIERS = {"CN": (3000,800,200,100), "HK": (3000,800,200,100), "US": (2000,500,100,30)}
-VERSION = "slow-4"
+VERSION = "slow-5"
 FLOORS = ((4,10),(7,15),(10,20),(12,25))
 
 
@@ -243,11 +244,11 @@ def features(data):
             liquidity=liquidity,volume_ratio=ratio,ma_gap_pct=100*(ma20/ma60-1),
             high_gap_pct=100*(p[-1]/max(p)-1),above=p[-1]>=ma20,
             persistence=.6*above+.4*steady,drawdown=dd,risk=risk,
-            jump_days=jumps,above_days=round(above*20),spark=p[-20:]))
+            jump_days=jumps,**robust_path(p,indices[0]),above_days=round(above*20),spark=p[-20:]))
     return result
 
 
-def shortlist(data, rows=None):
+def shortlist(data, rows=None, *, legacy=False):
     if rows is None:
         rows=features(data)
     if len(rows)<30 or len(rows)<.65*data['counts']['sampled'] or data['counts']['quotes']<.7*data['counts']['pool']:
@@ -255,11 +256,13 @@ def shortlist(data, rows=None):
     keys=('return_20d','return_60d','liquidity','volume_ratio','drawdown','risk')
     values={k:[r[k] for r in rows] for k in keys}
     passed=[]
-    for r in rows:
+    for source in rows:
+        r=dict(source)
         ps={k:percentile(values[k],r[k]) for k in keys}
         a,b=FLOORS[r['tier']]
         strength=.45*ps['return_20d']+.55*ps['return_60d']
-        if (r['return_20d']<a or r['return_60d']<b or strength<.60 or ps['liquidity']<.20
+        floors=(r['return_20d']<a or r['return_60d']<b) if legacy else min(r['return_20d'],r['return_60d'])<=0
+        if (floors or strength<.60 or ps['liquidity']<.20
                 or not r['above'] or r['ma_gap_pct']<1 or r['high_gap_pct'] < -15 or r['persistence']<.5):
             continue
         peers=[p for p in rows if r['sector'] and r['sector']==p['sector']]
@@ -269,6 +272,12 @@ def shortlist(data, rows=None):
             sector=sum(percentile([p[k] for p in peers],r[k]) for k in keys[:2])/2
             strength=.75*strength+.25*sector
             r['industry_percentile']=round(sector*100,1)
+        if not legacy:
+            # Former size thresholds are smooth score anchors. Only positive paths qualify.
+            absolute=.45*min(1,r['return_20d']/a)+.55*min(1,r['return_60d']/b)
+            strength=.8*strength+.2*absolute
+            retained=min(1,max(0,r['ex_best_pct']/r['return_20d']))
+            r['persistence']=.6*r['persistence']+.2*retained+.2*r['positive_weeks']/4
         liquid=.75*ps['liquidity']+.25*ps['volume_ratio']
         stability=1-.6*ps['drawdown']-.4*ps['risk']
         r['liquidity_percentile']=round(100*ps['liquidity'],1)
@@ -282,8 +291,12 @@ def shortlist(data, rows=None):
             flags.append('高波动')
         if r['jump_days']>=3:
             flags.append('集中急涨')
+        profile='swing' if flags else 'steady'
+        if not legacy and not flags and r['ex_best_pct'] < .5*r['return_20d']:
+            profile='jump'
+            flags.append('单日主导')
         r.update(flags=flags, risk_percentile=round(100*ps['risk'],1),
-                 profile='swing' if flags else 'steady',
+                 profile=profile,
                  components=dict(strength=round(30*strength,2), persistence=round(25*r['persistence'],2),
                                  liquidity=round(20*liquid,2), stability=round(15*stability,2)))
         passed.append(r)
@@ -316,18 +329,21 @@ def evidence(items,end):
 
 def rank(data, lookup, capture=None):
     rows=features(data)
+    signals=scan(data,rows)
     candidates=shortlist(data,rows)
+    baseline=shortlist(data,rows,legacy=True)
     m=data['market']
     info={}
     # Size each enrichment request within the existing US provider limit.
-    for start in range(0,len(candidates),8):
-        batch=[r['symbol'] for r in candidates[start:start+8]]
+    symbols=list(dict.fromkeys(r['symbol'] for r in candidates+baseline))
+    for start in range(0,len(symbols),8):
+        batch=symbols[start:start+8]
         try:
             info.update(lookup(m,batch))
         except Exception:
             continue
     end=date.fromisoformat(data['session_date'])
-    for r in candidates:
+    for r in candidates+baseline:
         payload=info.get(r['symbol']) or {}
         for k,v in payload.items():
             if k.startswith('inst_') or k in ('capital_signal','capital_signal_coverage'):
@@ -348,22 +364,27 @@ def rank(data, lookup, capture=None):
             r['catalyst_tags']+=' · 持仓数据 '+proof['asof']
         for k in ('return_20d','return_60d','return_pct','ma_gap_pct','high_gap_pct'):
             r[k]=round(r[k],2)
+    baseline.sort(key=lambda r:(-r['trend_score'],r['symbol']))
+    data['legacy']=[r['symbol'] for r in baseline]
+    data['legacy_groups']={g:[r['symbol'] for r in baseline if r['profile']==g] for g in ('steady','swing')}
+    old_rank={s:n for n,s in enumerate(data['legacy'],1)}
+    data['signals']=signals
     previous=sorted(candidates,key=lambda r:(-r['trend_score'],r['symbol']))
     for n,row in enumerate(previous,1):
         row['score_rank']=n
+        row['legacy_rank']=old_rank.get(row['symbol'])
     # The swing subset remains available as a separate view, never fills a steady quota.
-    steady=[r for r in previous if not r['flags']]
-    swing=[r for r in previous if r['flags']]
+    steady,jump,swing=([r for r in previous if r['profile']==g] for g in ('steady','jump','swing'))
     if capture is not None:
         capture.extend(previous)
     return dict(version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
                 counts=dict(data['counts'],ranking_pool=len(rows),sector_coverage=sum(bool(r['sector']) for r in rows),
-                            sector_scored=sum('industry_percentile' in r for r in candidates),eligible=len(candidates),steady=len(steady),swing=len(swing)),
-                items=steady[:10],swing=swing[:10])
+                            sector_scored=sum('industry_percentile' in r for r in candidates),eligible=len(candidates),steady=len(steady),jump=len(jump),swing=len(swing),signals=len(signals)),
+                items=steady[:10],jump=jump[:10],swing=swing[:10],signals=signals)
 
 
 def read_board(root, market, now):
-    markets,meta,swing={},{},{}
+    markets,meta,swing,jump,signals={},{},{},{},{}
     for m in ([market] if market else TIERS):
         end=str(endpoint(m,now))
         try:
@@ -371,6 +392,8 @@ def read_board(root, market, now):
             if board.get('version')!=VERSION or board['market']!=m or board['session_date']!=end:
                 raise ValueError('session mismatch')
             markets[m]=board['items']
+            signals[m]=board.get('signals',[])
+            jump[m]=board.get('jump',[])
             swing[m]=board.get('swing',[])
             meta[m]={k:board[k] for k in ('session_date','generated_at','counts')}
             if 'ranking_pool' not in meta[m]['counts']:
@@ -387,4 +410,4 @@ def read_board(root, market, now):
             markets[m]=[]
             meta[m]=dict(session_date=end,pending=True)
     return dict(mode='slow',days=60,limit=10,market=market,markets=markets,meta=meta,
-                stale=any(v.get('pending') for v in meta.values()),version=VERSION,swing=swing)
+                stale=any(v.get('pending') for v in meta.values()),version=VERSION,swing=swing,jump=jump,signals=signals)
