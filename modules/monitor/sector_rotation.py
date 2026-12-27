@@ -113,6 +113,7 @@ def sector_rotation(market, panel, sectors, names, end, days):
     current, previous = [], []
     amounts=defaultdict(list)
     sources=Counter()
+    filled=Counter()
     highs=defaultdict(list)
     history=sessions(market,end,21)
     for symbol, series in panel.items():
@@ -130,6 +131,10 @@ def sector_rotation(market, panel, sectors, names, end, days):
         if old is None:
             continue
         # Unclassified, flat and declining stocks still contribute to both market medians.
+        if market=='US':
+            for provider in {series[d][3] for d in (base,prior) if len(series[d])>3 and
+                             series[d][3] in ('Yahoo US daily','Tencent US daily')}:
+                filled[provider]+=1
         current.append(move)
         previous.append(old)
         if sector:
@@ -147,7 +152,7 @@ def sector_rotation(market, panel, sectors, names, end, days):
     n = len(current)
     valid = result['valid']
     count = sum(totals.values())
-    result.update(classified=count, matched=n, matched_pct=round(100*n/valid,1) if valid else None)
+    result.update(classified=count, supplemented_by_source=dict(filled), matched=n, matched_pct=round(100*n/valid,1) if valid else None)
     mid, old_mid = (median(current),median(previous)) if n >= MIN_MARKET else (None,None)
     if mid is not None:
         result.update(market_median_pct=round(mid,2), previous_market_median_pct=round(old_mid,2))

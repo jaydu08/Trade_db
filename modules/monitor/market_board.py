@@ -102,7 +102,7 @@ def clean_tags(text):
                       if x.strip() not in ('','LLM不可用','搜索无结果','暂无新闻催化','unknown','Unknown'))[:160]
 
 
-def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
+def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
     """One bounded read of public market columns. Never substitute ingestion date for US close."""
     lo=period_base(m,end,180)
     start,stop=str(lo),str(end+timedelta(days=int(m=='US')))
@@ -176,8 +176,11 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None):
                 if d!=end and prior_bar and prior_bar[0] and math.isclose(p,prior_bar[0],rel_tol=.0001):
                     amount=prior_bar[1]
                 panel[k][d]=(p,amount if isinstance(amount,(int,float)) and math.isfinite(amount) and amount>0 else None,6,'Tencent EOD')
+    if m=='US' and use_us_window:
+        from modules.ingestion.us_window import overlay
+        overlay(root,panel,end,cutoff,quality)
     long=read_file(slow/f'{m}.long.json') if cutoff is None else {}
-    if long.get('session_date')==str(end):
+    if long.get('session_date')==str(end) and (m!='US' or use_us_window):
         for k,prices in long.get('rows',{}).items():
             if k not in panel or lo in panel[k] or not isinstance(prices,dict):
                 continue
