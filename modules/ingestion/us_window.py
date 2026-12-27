@@ -8,7 +8,7 @@ import time
 
 import requests
 
-from modules.market_sessions import NY, us_close_at, us_last_completed
+from modules.market_sessions import NY, us_close_at, us_last_completed, us_is_session
 from modules.monitor.long_window import ticker
 from modules.monitor.market_board import period_base
 from modules.monitor.slow_trend import equity, sessions
@@ -106,14 +106,18 @@ def overlay(root,panel,end,cutoff,quality):
         return
     days=calendar(end)
     cutoff=cutoff or datetime.now(timezone.utc)
+    if cutoff.tzinfo is None or not us_is_session(end) or cutoff<us_close_at(end):
+        return
     for s,row in raw.items():
         bars=panel.get(s)
-        if not bars or not bars.get(end,(None,))[0]:
+        if not bars or not bars.get(end,(None,))[0] or bars[end][2]<=0:
             continue
         try:
+            if not row.get('source'):
+                continue
             stamp=datetime.fromisoformat(row['checked_at'])
             last=date.fromisoformat(row['end'])
-            if (last>end or stamp>cutoff or stamp<us_close_at(last) or row['source'] not in PROVIDERS
+            if (last>end or stamp>cutoff or us_last_completed(stamp)!=last or row['source'] not in PROVIDERS
                     or (end-last).days>35 or row['matches']<3):
                 continue
             additions={}
@@ -123,7 +127,7 @@ def overlay(root,panel,end,cutoff,quality):
                 if not d or d>last or not agrees(price,price):
                     continue
                 if d in bars:
-                    if bars[d][0]:
+                    if bars[d][0] and bars[d][2]>0:
                         if not agrees(price,bars[d][0]):
                             raise ValueError('changed primary')
                         common+=1
@@ -144,8 +148,10 @@ def refresh(root,end,limit=24):
     prior=period_base('US',base,30)
     raw=read(root)
     live={s:r for s,r in raw.items() if s in panel and r.get('end','')>=min(calendar(end))}
+    window=calendar(end).values()
     need=[s for s,v in panel.items() if v.get(end,[None])[0] and equity(s,names.get(s,''),'US')
-          and (prior not in v or base not in v)]
+          and (prior not in v or base not in v)
+          and sum(1 for d in window if d in v and v[d][0] and v[d][2]>0)>=3]
     attempted={s:r.get('attempt','') for s,r in live.items()}
     need.sort(key=lambda s:(attempted.get(s,''),base not in panel[s],s))
     count=Counter()

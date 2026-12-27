@@ -53,4 +53,13 @@
 - A 股用人民币，港股用港元。保留原有可信正数。补缺时先用 BaoStock 不复权日线和港交所主板港元日报，再查东财不复权日线。证券、交易日、币种、收盘价和截至时间都要匹配。不用成交量乘价格还原金额。周月单股成交变化只比较同一来源、两个半窗各至少两个观测日的均值，每半窗最多取末三天。
 - 来源说明见 [港交所日报](https://www.hkex.com.hk/eng/stat/smstat/dayquot/qtn.asp)、[BaoStock 日线](https://www.baostock.com/mainContent?file=stockKData.md)、[iShares IWM](https://www.ishares.com/us/products/239710/ishares-russell-2000-etf) 和 [iShares IXUS](https://www.ishares.com/us/products/244048/ishares-core-msci-total-international-stock-etf)。
 
-后台随 `scripts/update_slow_trend.py` 在收盘后采集。每轮每市场最多补两个缺少整批数据的交易日，并限量补单股缺口，滚动检查最近 30 个交易日。按交易日保存行业表，成交额库按市场、日期、代码、来源去重。原始数据仅在服务器 `data/market_evidence/` 与持仓缓存中保存。网页和导出仅读取本地数据。补充数据在实际采集后可见，旧快照、旧交易日的慢趋势评分和名单均保持原样。
+后台随 `scripts/update_slow_trend.py` 在收盘后采集。每轮每市场最多补两个缺少整批数据的交易日，并限量补单股缺口，滚动检查最近 40 个交易日。按交易日保存行业表，成交额库按市场、日期、代码、来源去重。原始数据仅在服务器 `data/market_evidence/` 与持仓缓存中保存。网页和导出仅读取本地数据。补充数据在实际采集后可见，旧快照、旧交易日的慢趋势评分和名单均保持原样。
+
+## slow-6 的核验口径
+
+- 慢趋势流动性取近 20 个交易日成交额中位数。比较前后两个窗口时，需有完整 40 日成交额。各窗口独立标注 `liquidity_basis` 和 `turnover_ratio_basis`。缺数据时，整个比较按每日收盘价乘成交股数计算代理值，标记为 `price_volume_proxy`，不写回实际成交额。美股当前采用代理值。科创板 688、689 的腾讯股数无需再乘 100。
+- 美股相邻窗口最多补充近 60 个交易日内缺失的历史收盘。腾讯日线或 Yahoo 美元股票日线必须与采集时的最新主收盘和另外至少两日匹配，重叠日有冲突就拒用。价格按纽约交易日对齐，不使用调整后收盘字段，不能据此推断完整复权收益。日线不得填补当前收盘、成交额或已有冲突记录。旧 180 日缓存只补早于 90 日基准的观测。
+- `rotation.supplemented_by_source` 按本期和上期的基准日统计补充价格涉及的共同样本。分母为当期有完整起止价格的普通股候选。行业计算仍需至少 5 个共同样本，行业内共同样本至少覆盖当期的 60%。
+- 首次成功冻结同时保存信号和对照。按同市场、同业、市值相差不超过 2 倍、当日成交额相差不超过 3 倍匹配，组内不重复使用对照。若未能匹配全部标的，只观察匹配子集。用 `matched_members`、`match_eligible_members`、`control_priced` 和 `control_gaps` 检查覆盖。新旧版本的结果分开评估。
+- `non_overlapping_matched_control_excess_pp` 表示按信号时间预先排定的非重叠窗口中，策略配对子集相对对照的平均毛收益差，单位为百分点。样本数见同前缀的 `pairs`。成本情景从组合收益扣除 0、20、50 个基点。没有完成的窗口时保持空值。前瞻采价暂缺时仅在收盘后 5 小时内依照原定时器重试，间隔至少 15 分钟，含首次最多 3 次。
+- 周月主文件接近 300,000 字节时可提前拆分。若 `market_extensions.detail_in` 或 `source_health[].full_sample_in` 存在，到本期 `equity_context.path` 按指针读取扩展和完整样例。明细上限为 600,000 字节，发布前核对摘要、市场、日期和父快照标识。

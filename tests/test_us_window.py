@@ -49,3 +49,16 @@ class USWindowTest(unittest.TestCase):
         chart['events']=dict(splits={'a':dict(date=stamps[5])})
         with self.assertRaisesRegex(ValueError,'split'):
             normalize('TEST',raw,self.panel,self.end)
+
+    def test_previous_cache_cannot_publish_intraday_or_validate_itself(self):
+        d=date(2026,12,28)
+        row=normalize('TEST',self.raw,self.panel,self.end)
+        self.panel[d]=(11,120,6,'primary')
+        with TemporaryDirectory() as tmp:
+            save(Path(tmp),{'TEST':row})
+            overlay(Path(tmp),{'TEST':self.panel},d,datetime(2026,12,28,14,tzinfo=NY),Counter())
+            self.assertEqual(len(self.panel),5)
+            self.panel[self.days[-2]]=(10,None,0,'secondary')
+            self.panel[self.days[-3]]=(10,None,0,'secondary')
+            overlay(Path(tmp),{'TEST':self.panel},d,datetime(2026,12,28,17,tzinfo=NY),Counter())
+            self.assertEqual(len(self.panel),5)

@@ -121,3 +121,39 @@ class TestMarketBoard(unittest.TestCase):
         report=read_board(self.root,'HK',NOW)['meta']['HK']['evaluation']
         self.assertEqual([r['horizon'] for r in report],[5,20])
         self.assertTrue(all(r['stored']==1 and not r['complete'] for r in report))
+
+
+class TestLongIsolation(unittest.TestCase):
+    def test_legacy_long_file_cannot_fill_current_or_short_window(self):
+        from modules.monitor.market_board import load_panel
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            folder=root/'data/slow_trend'
+            folder.mkdir(parents=True)
+            lo=period_base('US',END,180)
+            base=period_base('US',END,7)
+            prices={str(lo):90,str(base):99,'2026-12-21':103,'2026-12-22':106,
+                    '2026-12-23':110,str(END):120}
+            scenarios=('MISSING','CONFLICT','GOOD')
+            (folder/'US.long.json').write_text(json.dumps(dict(session_date=str(END),
+                rows={s:prices for s in scenarios})))
+            db=sqlite3.connect(root/'data/ledger.db')
+            self.addCleanup(db.close)
+            db.executescript("""
+                CREATE TABLE trenddailybar(id INTEGER PRIMARY KEY,date,market,symbol,name,close,amount,source,catalyst_tags);
+                CREATE TABLE trendseedpool(date,market,symbol);
+            """)
+            for s in scenarios:
+                for d in ('2026-12-21','2026-12-22','2026-12-23',str(END)):
+                    if s=='MISSING' and d==str(END):
+                        continue
+                    close=200 if s=='CONFLICT' and d=='2026-12-22' else prices[d]
+                    db.execute('INSERT INTO trenddailybar VALUES (NULL,?,?,?,?,?,?,?,?)',
+                        (d,'US',s,s,close,10,'trend_pool_history_backfill',''))
+            db.commit()
+            panel=load_panel(root,'US',END)[0]
+            self.assertNotIn(END,panel['MISSING'])
+            self.assertNotIn(lo,panel['CONFLICT'])
+            self.assertIn(lo,panel['GOOD'])
+            for s in scenarios:
+                self.assertNotIn(base,panel[s])

@@ -184,18 +184,21 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
         for k,prices in long.get('rows',{}).items():
             if k not in panel or lo in panel[k] or not isinstance(prices,dict):
                 continue
-            # Require the latest overlap to agree with our independent daily bars.
-            anchor=max((d for d in panel[k] if str(d) in prices and panel[k][d][0]),default=None)
-            if not anchor or (end-anchor).days>45 or str(lo) not in prices:
-                continue
-            if any(not isinstance(v,(float,int)) or not math.isfinite(v) or v<=0 for v in prices.values()):
-                continue
-            if not math.isclose(panel[k][anchor][0],prices[str(anchor)],rel_tol=.001):
+            # Old 180-day files cannot create a security, a session close, or
+            # any 1..90 day baseline. Secondary quotes cannot validate each other.
+            from modules.ingestion.us_window import agrees
+            primary={d:v[0] for d,v in panel[k].items() if v[2]>0 and v[0]}
+            overlaps=[d for d in primary if str(d) in prices]
+            if (end not in primary or str(lo) not in prices or len(overlaps)<3
+                    or (end-max(overlaps)).days>35
+                    or any(not agrees(primary[d],prices[str(d)]) for d in overlaps)
+                    or any(not agrees(v,v) for v in prices.values())):
                 quality['secondary_mismatch']+=1
                 continue
+            boundary=period_base(m,end,90)
             for raw,value in prices.items():
                 day=session(raw,True)
-                if day:
+                if day and day<boundary:
                     panel[k].setdefault(day,(value,None,0,'Yahoo close'))
     board=read_file(slow/f'{m}.json') if cutoff is None else {}
     evidence={r['symbol']:r for r in board.get('items',[])+board.get('swing',[])+board.get('jump',[])
