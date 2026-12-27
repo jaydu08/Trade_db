@@ -86,12 +86,13 @@ def public_slow(book):
             baseline_dates=r['baseline_dates'],market_percentile=r['market_percentile'],
             industry_percentile=r.get('industry_percentile'),peer_count=r['peer_count'],
             liquidity_percentile=r['liquidity_percentile'],above_ma20_sessions=r['above_days'],
+            liquidity_basis=r['liquidity_basis'],turnover_ratio_basis=r['turnover_ratio_basis'],
             max_drawdown_40_sessions_pct=round(100*r['drawdown'],2),
             ex_best_pct=round(r['ex_best_pct'],2),best_day_pct=round(r['best_day_pct'],2),
             positive_weeks=r['positive_weeks'],legacy_rank=item.get('legacy_rank'),
             institution_scored=bool(proof),
             institution_asof=str(date.fromisoformat(proof['asof'])) if proof else None))
-    return dict(version=VERSION,session_date=book['data']['session_date'],
+    return dict(version=VERSION,methods_revision=book['data'].get('methods_revision'),session_date=book['data']['session_date'],
                 generated_at=book['generated_at'],eligible=totals,**groups)
 
 
@@ -107,7 +108,7 @@ def targets(snapshot,m,end,base,days):
     for r in rows:
         if r.get('market')!=m or not r.get('symbol'):
             continue
-        if r.get('asset_type') in ('LEVERAGED_ETF','ETF','INVERSE_ETF','FUND','INDEX'):
+        if r.get('asset_type') in ('LEVERAGED_ETF','ETF','INVERSE_ETF','FUND','INDEX','PREFERRED','CLOSED_END_FUND'):
             continue
         s=canonical(str(r['symbol']),m)
         if not equity(s,r.get('name') or '',m):
@@ -228,9 +229,15 @@ def evaluation(root,m,end,cutoff):
             if row['horizon'] not in (5,20,60):
                 continue
             result={k:row[k] for k in ('horizon','complete','incomplete','late','pending','mean_return_pct')}
+            result['control_method']=row.get('control_method')
             result['groups']={g:{k:stats[k] for k in ('complete','incomplete','non_overlapping',
                 'non_overlapping_mean_pct','same_pool_pairs','same_pool_excess_pp','reference_pairs',
-                'reference_excess_pp','worst_drawdown_pct','worst_mae_pct','complete_paths','net_scenarios_pct')}
+                'reference_excess_pp','worst_drawdown_pct','worst_mae_pct','complete_paths','net_scenarios_pct',
+                'non_overlapping_net_scenarios_pct','non_overlapping_scheduled','non_overlapping_reference_pairs',
+                'non_overlapping_reference_excess_pp','matched_control_pairs','matched_control_excess_pp',
+                'matched_members','match_eligible_members','non_overlapping_matched_control_pairs',
+                'non_overlapping_matched_control_excess_pp','control_priced','control_gaps','suspect_price_paths',
+                'control_suspect_price_paths','gaps') if k in stats}
                 for g,stats in row['groups'].items() if g in ('steady','jump','swing','reference')
                 or g in {'tag:'+t for t in TAGS}}
             observations.append(result)
@@ -307,15 +314,15 @@ def build(root,snapshot,days,*,preview=False):
                 window='previous_trading_close' if days==1 else 'calendar_days_to_previous_open_session',
                 quality=quality,stale=any(v['stale'] for v in markets.values()),markets=markets,
                 methodology=dict(scope='Trend close equity candidates, not full market. All signed returns before display limits.',
-                    source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares holdings, mapped Eastmoney and Yahoo equity sectors. A/H cash turnover from the existing panel, BaoStock, HKEX and unadjusted Eastmoney daily bars.',
+                    source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares holdings, mapped Eastmoney and Yahoo equity sectors. US missing historical closes only: Tencent or Yahoo daily USD, same ticker and at least 3 matching closes including latest at ingestion. A/H cash turnover from the existing panel, BaoStock, HKEX and unadjusted Eastmoney daily bars.',
                     price_basis='price change only; adjustment not unified. No dividend reinvestment.',
                     sector_resonance='n>=5, up>n/2 and median return > max(0,market median). UI shows first 3.',
                     peer_includes_self=True,sector_excess_pp='stock return minus full sector median in percentage points',
                     sector_percentile='within-sector midrank 0..100, including flat and negative returns',
-                    slow_trend='Latest frozen UI groups, max 10 each. 20/60 calendar days regardless of report period. MA and drawdown use trading sessions.',
+                    slow_trend='Latest frozen UI groups, max 10 each. 20/60 calendar days regardless of report period. MA and drawdown use trading sessions. reported_20=20 session median cash amount. reported_40=ratio of two complete 20-session medians. price_volume_proxy=close times share volume throughout that comparison.',
                     rotation='Adjacent windows, same members frozen at cutoff. Require >=5 peers, >=60% overlap. Partial coverage is not full-market breadth.',
                     relative_patterns='Up and peer P80+ against falling or resonating sector. Down and P20- in resonating sector. Defensive if loss no more than half a falling pool median. Up to five per pattern.',
-                    forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=legacy steady. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified.',
+                    forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=legacy steady. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified. Matched spread uses only complete same-sector control pairs fixed at signal time (cap within 2x, same-day cash within 3x), gross percentage points. Non-overlapping windows scheduled before observing exits.',
                     evidence='Supplementary iShares classifications use holdings dates. Mapped vendor industries use the matched quote session, not issuer release dates. Missing or ambiguous labels stay null. Supplemental labels never rescore an existing frozen ranking. Amount sources count both endpoints of each pair.',
                     breadth='amount_share_pct compares end sessions only across classified names with both reported amounts. Not full-window turnover. high20_breakouts uses 21 complete closes. Missing coverage is null.',
                     signals='Independent slow universe. 5s=5 completed sessions; volume_ratio=median share volume last 5 / prior 20 sessions; rank change vs previous 5 sessions. Breakout and pullback are research leads.',
@@ -385,6 +392,38 @@ def bound_detail(detail):
         raise ValueError('equity context exceeds bounded size')
 
 
+def _extension_link(block):
+    header={k:block[k] for k in ('schema_version','snapshot_id','generated_at','quality','stale') if k in block}
+    return dict(header,detail_in='equity_context.market_extensions')
+
+
+def _layouts(snapshot,days):
+    """Lossless alternatives in priority order. Each uses the same frozen detail path."""
+    yield snapshot,{}
+    samples={}
+    if days!=1:
+        health=[]
+        for h in snapshot.get('source_health',[]):
+            rows=h.get('excluded_candidates') or []
+            if len(rows)>3:
+                domain=h['domain']
+                if domain in samples:
+                    raise ValueError('duplicate excluded sample domain')
+                samples[domain]=rows
+                h=dict(h,excluded_candidates=rows[:3],excluded_sample_size=len(rows),
+                       full_sample_in='equity_context.excluded_samples.'+domain)
+            health.append(h)
+        if samples:
+            yield dict(snapshot,source_health=health),dict(excluded_samples=samples)
+    block=snapshot.get('market_extensions') or {}
+    if block.get('schema_version'):
+        parent=dict(snapshot,market_extensions=_extension_link(block))
+        if samples:
+            yield dict(parent,source_health=health),dict(excluded_samples=samples,market_extensions=block)
+        # The extension alone may fit in the detail even when both blocks do not.
+        yield parent,dict(market_extensions=block)
+
+
 def pack(root,output,snapshot,days,limit):
     """Write a linked public supplement before the parent is frozen."""
     from generate_agent_snapshot import atomically_write
@@ -399,48 +438,27 @@ def pack(root,output,snapshot,days,limit):
     summary={m:compact(v) for m,v in detail['markets'].items()}
     rich=dict(markets=summary,research_instructions=GUIDE,
               peer_leader_unit='sector_excess_pp',slow_window='20/60 calendar days')
-    parent=dict(snapshot)
-    raw,ref=_reference(detail,days)
-
-    def fit(fields):
-        return encode(dict(parent,equity_context=dict(ref,**fields)))
-
-    if len(fit(rich))>limit and days!=1:
-        # Keep every published exclusion sample accessible, even when diagnostics grow.
-        extras={}
-        health=[]
-        for h in snapshot.get('source_health',[]):
-            h=dict(h)
-            rows=h.get('excluded_candidates') or []
-            if len(rows)>3:
-                extras[h['domain']]=rows
-                h.update(excluded_candidates=rows[:3],excluded_sample_size=len(rows),
-                         full_sample_in='equity_context.excluded_samples.'+h['domain'])
-            health.append(h)
-        if extras:
-            parent['source_health']=health
-            detail['excluded_samples']=extras
-            raw,ref=_reference(detail,days)
-    if len(fit({}))>limit and (parent.get('market_extensions') or {}).get('schema_version'):
-        # Previously embedded, already public. Keep a dated copy, not a link to live data.
-        block=parent['market_extensions']
-        detail['market_extensions']=block
-        parent['market_extensions']={k:block[k] for k in
-            ('schema_version','snapshot_id','generated_at','quality','stale') if k in block}
-        parent['market_extensions'].update(detail_in='equity_context.market_extensions')
-        raw,ref=_reference(detail,days)
-    for fields in (rich,dict(research_instructions=GUIDE),{}):
-        data=fit(fields)
-        if len(data)<=limit:
+    # Leave room for variation in weekly/monthly diagnostics. The 90% target
+    # must never discard samples or force an otherwise valid archive to fail.
+    target=limit*9//10
+    best=None
+    for parent,extras in _layouts(snapshot,days):
+        raw,ref=_reference(dict(detail,**extras),days)
+        if len(raw)>MAX_DETAIL:
+            continue
+        for priority,fields in enumerate((rich,dict(research_instructions=GUIDE),{})):
+            data=encode(dict(parent,equity_context=dict(ref,**fields)))
+            if len(data)<=limit:
+                score=(priority,len(data))
+                if best is None or score<best[0]:
+                    best=score,data,raw,ref
+                break
+        if best and (days==1 or best[0]<=(0,target)):
             break
-    else:
+    if best is None:
         raise ValueError('snapshot exceeds byte budget after splitting public supplements')
-    if len(raw)>MAX_DETAIL:
-        bound_detail(detail)
-        raw,ref=_reference(detail,days)
-        data=fit(fields)
-        if len(data)>limit:
-            raise ValueError('snapshot exceeds byte budget')
+    _,data,raw,ref=best
+    validate_link(json.loads(data),days,raw)
     # Precondition: generate() checked that the parent archive does not exist.
     # The publisher holds the writer lock. Retry can replace an unpublished orphan only.
     atomically_write(output/ref['path'].removeprefix('agent/v1/'),raw)
@@ -460,18 +478,29 @@ def validate_link(snapshot,days,raw):
             or detail.get('period')!=PERIODS[days] or detail.get('window_days')!=days
             or set(detail.get('markets',{}))!=set(VENUES)):
         raise ValueError('equity context archive link mismatch')
-    if (snapshot.get('market_extensions') or {}).get('detail_in') and not detail.get('market_extensions'):
-        raise ValueError('missing market extensions in supplement')
+    block=snapshot.get('market_extensions') or {}
+    if block.get('detail_in') or 'market_extensions' in detail:
+        stored=detail.get('market_extensions')
+        if not stored or not stored.get('schema_version') or stored.get('detail_in') or block!=_extension_link(stored):
+            raise ValueError('market extensions archive mismatch')
+    samples=detail.get('excluded_samples',{})
+    seen=set()
     for health in snapshot.get('source_health',[]):
         if health.get('full_sample_in'):
-            sample=detail.get('excluded_samples',{}).get(health['domain'],[])
-            if len(sample)!=health.get('excluded_sample_size') or sample[:3]!=health['excluded_candidates']:
+            domain=health['domain']
+            sample=samples.get(domain,[])
+            if (domain in seen or health['full_sample_in']!='equity_context.excluded_samples.'+domain
+                    or len(sample)<=3 or len(sample)!=health.get('excluded_sample_size')
+                    or sample[:3]!=health.get('excluded_candidates')):
                 raise ValueError('excluded sample archive mismatch')
+            seen.add(domain)
+    if seen!=set(samples):
+        raise ValueError('unreferenced excluded samples')
     for m,v in detail['markets'].items():
         if v['quality']!='missing' and v['session_date']!=snapshot['session_date'].get(m):
             raise ValueError('equity context market date mismatch')
-        if ref.get('markets') and compact(v)!=ref['markets'].get(m):
-            raise ValueError('equity context summary mismatch')
+    if 'markets' in ref and ref['markets']!={m:compact(v) for m,v in detail['markets'].items()}:
+        raise ValueError('equity context summary mismatch')
 
 
 def linked_paths(output,snapshot,days):
