@@ -558,7 +558,10 @@ def _us_daily_amounts(root, rows, bars, now):
                    amount_source_checked_at=utc_naive_iso(bar['updated_at']) if amount is not None else None,
                    amount_basis=('archive value; cash basis unverified' if quality=='archive_unverified'
                                  else 'archived NY regular close' if amount is not None else None))
-        if amount is None:
+        if quality=='archive_unverified':
+            if not row.get('alias_conflict') and _us_price_timing_ok(row,bar,now):
+                pending.append(row)
+        elif amount is None:
             if row.get('alias_conflict'):
                 row['amount_missing_reason'] += '; conflicting alias observations'
             elif not _us_price_timing_ok(row,bar,now):
@@ -570,6 +573,11 @@ def _us_daily_amounts(root, rows, bars, now):
         day = row['session_date']
         code = amount_symbol('US', row['symbol'])
         evidence = us_amount_evidence(records,code,day,row['price'],now)
+        if row['amount'] is not None:
+            if evidence and math.isclose(row['amount'],evidence[0],rel_tol=0,abs_tol=.005):
+                row.update(amount_quality='observed',amount_basis='archived amount matches verified USD close',
+                           amount_verified_by=evidence[1],amount_verified_at=evidence[2])
+            continue
         if evidence:
             amount, source, checked = evidence
             row.update(amount=amount, amount_quality='observed', amount_missing_reason=None,

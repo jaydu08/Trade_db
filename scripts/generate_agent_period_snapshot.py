@@ -128,6 +128,7 @@ def _amount_window(market, symbol, points, baseline, days, records, now):
     code = amount_symbol(market, symbol)
     series = defaultdict(list)
     conflict = False
+    verified = {}
     for day, bar in points:
         if market in ('CN', 'HK', 'US') and day < baseline:
             continue
@@ -147,9 +148,12 @@ def _amount_window(market, symbol, points, baseline, days, records, now):
             # Preserve an existing US amount. A different endpoint would make
             # an alternate series inconsistent with the displayed cash figure.
             if market=='US' and day==end and latest is not None and not math.isclose(
-                    latest,amount,rel_tol=1e-8,abs_tol=.01):
+                    latest,amount,rel_tol=0,abs_tol=.005):
                 conflict = True
                 continue
+            if market=='US' and day==end and latest is not None and status=='archive_unverified':
+                status='observed'
+                verified=dict(amount_verified_by=provider,amount_verified_at=stamp)
             series[('supplement', provider)].append((day, amount))
             if day == end and latest is None:
                 latest, status, reason, source, checked = amount, 'observed', None, provider, stamp
@@ -174,7 +178,7 @@ def _amount_window(market, symbol, points, baseline, days, records, now):
                          early_dates=[str(d) for d, _ in early], late_dates=[str(d) for d, _ in late],
                          source=provider, method='mean of up to three same-source observed bars per half')
             break
-    result = dict(amount_latest=latest, amount_status=status, amount_missing_reason=reason,
+    result = dict(**verified, amount_latest=latest, amount_status=status, amount_missing_reason=reason,
                   amount_source=source, amount_change_pct=change, amount_change_basis=basis,
                   amount_change_missing_reason=None if change is not None else
                   'conflicting US endpoint amount; archived figure retained' if conflict else
