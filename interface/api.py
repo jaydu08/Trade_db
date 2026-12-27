@@ -1091,6 +1091,13 @@ def get_trend(
         raise HTTPException(status_code=400, detail=f"days must be one of {sorted(allowed_days)}")
     market_filter = _normalize_trend_market(market, {"CN", "HK", "US", "CF"})
 
+    from modules.monitor.market_board import ROOT, BJT, VENUES, quote_board, board as close_view
+    from modules.monitor.adjusted_ranking import enabled
+    if enabled(ROOT) and market_filter in VENUES:
+        now=dt.datetime.now(BJT)
+        return (quote_board(ROOT,market_filter,days,limit,now) if refresh_prices else
+                close_view(ROOT,market_filter,days,limit,now))
+
     from modules.monitor.trend_service import TrendCalculator
     from modules.ingestion.institutional_factor import get_institutional_change_map
     from core.db import get_ledger_session
@@ -1098,7 +1105,8 @@ def get_trend(
     from sqlmodel import select
 
     calc = TrendCalculator()
-    raw = calc.calculate_trend(days=days, topn_override=limit, only_market=market_filter)
+    raw = calc.calculate_trend(days=days, topn_override=limit,
+                               only_market=market_filter or ('CF' if enabled(ROOT) else ''))
     if market_filter:
         raw = {market_filter: raw.get(market_filter, [])}
 
@@ -1251,6 +1259,11 @@ def get_trend(
                 ),
                 reverse=True,
             )
+    if not market_filter and enabled(ROOT):
+        now=dt.datetime.now(BJT)
+        for venue in VENUES:
+            view=(quote_board if refresh_prices else close_view)(ROOT,venue,days,limit,now)
+            result[venue]=view['markets'][venue]
     return {"days": days, "limit": limit, "market": market_filter, "markets": result}
 
 

@@ -1,5 +1,6 @@
 """Close-only research signals. No network, no position or account inputs."""
 from collections import defaultdict
+from modules.monitor.adjusted_ranking import prices as chart
 from math import log, sqrt, fsum
 from statistics import median, mean
 from bisect import bisect_left, bisect_right
@@ -54,14 +55,14 @@ def scan(data, rows):
     groups=defaultdict(list)
     for r in rows:
         s=r['symbol']
-        p=bars[s]['prices']
+        p=chart(bars[s])
         v=bars[s]['volume']
         r['return_5s']=100*(p[-1]/p[-6]-1)
         r['previous_5s']=100*(p[-6]/p[-11]-1)
         r['prior_40s']=100*(p[-6]/p[-46]-1)
         r['breakout']=p[-1]>max(p[-21:-1])
         typical=median(v[-25:-5])
-        r['turnover_5v20']=median(v[-5:])/typical if typical and v[-1]>0 else None
+        r['turnover_5v20']=median(v[-5:])/typical if typical and v[-1]>0 and not bars[s].get('volume_break') else None
         moves[s]=[log(y/x) for x,y in zip(p,p[1:])]
         if r.get('sector'):
             groups[r['sector']].append(moves[s])
@@ -151,6 +152,12 @@ def recent(folder,data,history=20):
     records={}
     for s,items in seen.items():
         day,tags,price=items[-1]
+        if data.get('price_basis')=='qfq':
+            window=sessions(m,d,60)
+            series=chart(current[s])
+            if len(series)!=len(window) or date.fromisoformat(day) not in window:
+                continue
+            price=series[window.index(date.fromisoformat(day))]
         records[s]=dict(last_signal_date=day,last_tags=tags,signal_sessions=len(items),
                         since_last_signal_pct=round(100*(current[s]['prices'][-1]/price-1),2))
     return dict(prior_sessions=observed,lookback_sessions=history,by_symbol=records,previous=previous,

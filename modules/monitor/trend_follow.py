@@ -6,7 +6,9 @@ import json
 import math
 import time
 import logging
+import sqlite3
 
+from modules.monitor.adjusted_ranking import prices as chart, vector, discontinuity
 from modules.monitor.trend_stages import phase, stamp, ORDER, LONG_FIELDS
 
 LOG=logging.getLogger(__name__)
@@ -51,6 +53,8 @@ def targets(root,m,end,tracking):
                 public[s]=max(public.get(s,''),str(day))
         except (ValueError,TypeError,OSError,KeyError):
             LOG.warning('Invalid dated board %s %s',m,key)
+    from modules.listed_instruments import resolve
+    public={s:stamp for s,stamp in public.items() if not resolve(m,s,'')}
     focus=[]
     try:
         doc=build_focus(root,datetime.now(BJT)) or {}
@@ -121,8 +125,20 @@ def attach(root,data,end,board,*,online=False):
     # Only bars that passed the feature screen may supply the full strategy state.
     syms=set(data['observed'])
     rows={r['symbol']:r for r in data['rows']}
-    missing=[s for s in names if s not in rows]
+    from modules.monitor.slow_trend import sessions
+    from modules.monitor import adjustment_sources as factors,follow_sources
+    from modules.listed_instruments import resolve
+    m=data['market']
+    verified=data.get('price_basis')=='qfq'
+    records=factors.load(root,m,end) if verified else {}
+    missing=[s for s in names if s not in syms and not resolve(m,s,'')]
+    failures={s:'non_equity' for s in names if resolve(m,s,'')}
     extra=archived_paths(root,data['market'],end,missing)
+    if missing and verified:
+        try:
+            extra.update(follow_sources.paths(root,m,end,missing,online=online))
+        except (OSError,ValueError,KeyError,TimeoutError,sqlite3.Error) as e:
+            LOG.warning('Supplemental price and volume unavailable %s',type(e).__name__)
     if online:
         try:
             extra.update(off_board(data,end,[s for s in missing if s not in extra]))
@@ -133,7 +149,7 @@ def attach(root,data,end,board,*,online=False):
         # Prior daily leaders and enabled focus symbols deserve a structural
         # check even when the entire peer group fell together.
         bar=rows[s]
-        changes=phase(bar['prices'],bar['volume'],True)
+        changes=phase(chart(bar),None if bar.get('volume_break') else bar['volume'],True)
         record=alerts[s]
         if '趋势破坏' in changes and '趋势破坏' not in record['risk_flags']:
             record['risk_flags']=['趋势破坏']+record['risk_flags']
@@ -142,22 +158,37 @@ def attach(root,data,end,board,*,online=False):
     for s in names:
         if s in alerts:
             continue
-        r=rows.get(s) or extra.get(s)
+        if s in failures:
+            continue
+        r=extra.get(s) or rows.get(s)
         if not r:
             continue
-        if r.get('coverage')!='price_only' and (len(r.get('prices',()))!=60 or len(r.get('volume',()))!=60 or not r['volume'][-1]):
+        raw=r['prices']
+        if not 25<=len(raw)<=60 or any(not x>0 or not math.isfinite(x) for x in raw):
+            failures[s]='incomplete_verified_prices'
             continue
-        p=r['prices']
-        if any(not x>0 or not math.isfinite(x) for x in p) or any(not .55<y/x<1.8 for x,y in zip(p,p[1:])):
+        p=vector(records.get(s),sessions(m,end,len(raw)),raw) if verified else raw
+        if not p:
+            failures[s]='adjustment_missing'
             continue
-        reasons=phase(p,r['volume'],True)
+        if not r.get('raw_jump_confirmed') and any(not .55<y/x<1.8 for x,y in zip(p,p[1:])):
+            failures[s]='unverified_jump'
+            continue
+        v=r.get('volume')
+        if (not v or len(v)!=len(p) or any(not x or x<=0 or not math.isfinite(x) for x in v)
+                or discontinuity(raw,p)):
+            v=None
+        reasons=phase(p,v,True)
         tags=[tag for tag in ORDER if tag in reasons]
         alerts[s]=dict(**stamp(tags,[],False),tags=tags,reasons=[reasons[t] for t in tags],
-                       coverage=r.get('coverage','price_volume_only'),source=r.get('source'),return_5s=round(100*(p[-1]/p[-6]-1),2))
+                       coverage='price_volume_only' if v else 'price_only',source=r.get('source'),
+                       return_5s=round(100*(p[-1]/p[-6]-1),2))
     data['public_follow']={s:alerts[s]['risk_flags'] for s in public if s in alerts}
     board['counts'].update(tracked_count=len(public),tracked_missing=sum(s not in alerts for s in public))
+    for key,coverage in [('tracked_full','full'),('tracked_volume','price_volume_only'),('tracked_price_only','price_only')]:
+        board['counts'][key]=sum(s in alerts and alerts[s].get('coverage','full')==coverage for s in public)
     data['follow_results']={s:dict(alerts[s],coverage=alerts[s].get('coverage','full'))
-                            if s in alerts else dict(coverage='missing',missing_reason='no_complete_verified_path')
+                            if s in alerts else dict(coverage='missing',missing_reason=failures.get(s,'no_complete_verified_path'))
                             for s in names}
     # Reattach price-only alerts for public alumni. Membership in a private
     # list can neither make a ticker public nor change its public risk tag.
@@ -169,12 +200,12 @@ def attach(root,data,end,board,*,online=False):
             continue
         if not state['risk_flags']:
             continue
-        bar=rows.get(s) or extra[s]
+        bar=extra.get(s) or rows[s]
         hit=current.get(s)
         if not hit:
-            p=bar['prices']
+            p=chart(bar) if s in syms else bar['prices']
             hit=dict(symbol=s,name=bar['name'][:64],price=p[-1],sector=bar.get('sector'),
-                     return_5s=round(100*(p[-1]/p[-6]-1),2),coverage=state.get('coverage','full'))
+                     return_5s=state.get('return_5s',round(100*(p[-1]/p[-6]-1),2)),coverage=state.get('coverage','full'))
             board['signals'].append(hit)
         if hit.get('tags')!=state['tags']:
             was=tracking.get('prior_risks',{})
@@ -193,6 +224,11 @@ def attach(root,data,end,board,*,online=False):
             featured=board['items']+[r for r in board['signals'] if r['new_tags']][:6]
             requested=[s for s in focus if s in syms]+[r['symbol'] for r in featured+joined]
             long_context.refresh(root,data,end,list(dict.fromkeys(requested)),limit=64,budget=55)
+            from modules.monitor import long_supplement
+            try:
+                long_supplement.refresh(root,data,end,requested,limit=4,budget=20)
+            except Exception as exc:
+                LOG.warning('Long-window fallback unavailable %s',type(exc).__name__)
         background=long_context.context(root,data,end)
         for s in focus:
             if s in data['follow_results'] and s in background and s in syms:

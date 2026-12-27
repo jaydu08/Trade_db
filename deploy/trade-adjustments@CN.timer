@@ -1,0 +1,13 @@
+[Unit]
+Description=Warm CN stock adjustment factors before ranking and collect new names
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 10:00:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 16:30:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 18:16:00 Asia/Shanghai
+Persistent=false
+AccuracySec=30s
+Unit=trade-adjustments@CN.service
+
+[Install]
+WantedBy=timers.target

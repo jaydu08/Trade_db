@@ -1,4 +1,4 @@
-"""Read-only, exchange-close Market Trend. No network in the request path."""
+"""Read-only, exchange-close Market Trend. Only explicit intraday refresh reads network quotes."""
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -13,6 +13,7 @@ from time import monotonic
 
 from modules.market_sessions import archive_trading_day
 from modules.monitor.equity_signals import leave_out
+from modules.monitor.adjusted_ranking import panel_view,prices as chart
 from modules.monitor.slow_trend import VERSION, BJT, canonical, endpoint, equity, features, sessions, trading
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,7 +85,7 @@ def pulse(root, m, now):
         eligible = {r['symbol'] for r in features(data)}
     except (TypeError,KeyError,ValueError,IndexError,StopIteration):
         return out
-    closes = [r['prices'] for r in data.get('rows',[]) if valid_row(r) and r['symbol'] in eligible]
+    closes = [chart(r) for r in data.get('rows',[]) if valid_row(r) and r['symbol'] in eligible]
     if not closes:
         return out
     moves = [100*(p[-1]/p[-2]-1) for p in closes]
@@ -227,7 +228,8 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
 
 
 def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
-    panel,seed,names,caps,sectors,tags,stats,evidence=inputs or load_panel(root,m,end)
+    view=panel_view(root,m,end,inputs or load_panel(root,m,end))
+    panel,seed,names,caps,sectors,tags,stats,evidence=view
     stats=stats.copy()
     base=period_base(m,end,days)
     rows=[]
@@ -306,7 +308,12 @@ def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
               median_pct=round(med,2) if med is not None else None,
               counts=dict(valid=len(rows),eligible=len(winners),amounts=len(amounts),**stats))
     meta.update(peer_includes_self=False,window='calendar_days',price_basis='price_only_unverified_adjustment',scope='trend_candidate_pool',currency={'CN':'CNY','US':'USD','HK':'HKD'}[m])
-    return dict(version='close-2',market=m,days=days,limit=limit,markets={m:selected},
+    if stats.get('qfq_required'):
+        from modules.monitor.adjustment_sources import source_label
+        meta.update(price_basis='qfq',adjustment_source=source_label(m))
+        for r in selected:
+            r['price_basis']='qfq'
+    return dict(version='close-3' if stats.get('qfq_required') else 'close-2',market=m,days=days,limit=limit,markets={m:selected},
                 meta={m:meta},stale=pending)
 
 
@@ -335,7 +342,7 @@ def board(root,m,days,limit,now):
     with LOCKS[m]:
         current=monotonic()
         if key not in CACHE or current-CACHE[key][0]>=180:
-            inputs=load_panel(root,m,end)
+            inputs=panel_view(root,m,end,load_panel(root,m,end))
             boards={n:close_board(root,m,end,n,200,inputs) for n in WINDOWS}
             from modules.monitor.sector_rotation import sector_rotation
             for n in (3,7,14,30):
@@ -353,3 +360,70 @@ def board(root,m,days,limit,now):
             CACHE[key]=(current,boards)
         result=CACHE[key][1][days]
         return dict(result,limit=limit,markets={m:result['markets'][m][:limit]})
+
+# Daily history and previous cash stay raw until the current session is known.
+LIVE_CACHE = {}
+
+
+def quote_board(root,m,days,limit,now):
+    """Re-rank the whole comparable pool on one as-of, never rebase the old top N."""
+    from modules.monitor.adjustment_sources import session_at, load
+    from modules.market_sessions import NY
+    from modules.ingestion.tencent_quote import fetch_quotes
+    venue=NY if m=='US' else BJT
+    local=now.astimezone(venue)
+    session=session_at(m,now)
+    completed=endpoint(m,now)
+    if completed==session:
+        return dict(board(root,m,days,limit,now),price_mode='last_close')
+    if session<completed or local.date()!=session:
+        raise ValueError('unverified live calendar')
+    with LOCKS[m]:
+        key=(root,m,session)
+        stamp=monotonic()
+        cached=LIVE_CACHE.get(key)
+        if not cached or stamp-cached[0]>90:
+            inputs=load_panel(root,m,completed)
+            panel,seed,names,caps,sectors,tags,stats,evidence=inputs
+            factors=load(root,m,session,cutoff=now)
+            pool=[s for s in panel if completed in panel[s] and panel[s][completed][0]
+                  and equity(s,names.get(s,'') or '',m)]
+            targets=[s for s in pool if s in factors]
+            ready=len(targets)>=max(10,.9*len(pool))
+            quotes=fetch_quotes(sorted(targets),m,timeout=4) if ready else {}
+            chosen={}
+            for s,q in quotes.items():
+                if s not in panel or q.get('session_scope')!='regular' or q.get('symbol')!=s:
+                    continue
+                try:
+                    ts=datetime.fromisoformat(q['timestamp'])
+                    ts=ts.astimezone(venue) if ts.tzinfo else ts.replace(tzinfo=venue)
+                    if (ts.date()!=session or (ts.hour,ts.minute)<(9,30) or ts>local+timedelta(minutes=2)
+                            or not q.get('price') or not math.isfinite(q['price']) or q['price']<=0
+                            or not q.get('volume') or q['volume']<=0):
+                        continue
+                    if local-ts>timedelta(minutes=30):
+                        # During a lunch recess allow the last morning observation.
+                        if m=='US' or (local.hour,local.minute)>(13,15) or (ts.hour,ts.minute)<(
+                                (11,25) if m=='CN' else (11,55)):
+                            continue
+                    series=dict(panel[s])
+                    series[session]=(q['price'],q.get('amount'),7,'Tencent intraday')
+                    chosen[s]=series
+                except (KeyError,ValueError,TypeError):
+                    continue
+            stats=stats.copy()
+            stats.update(live_pool=len(pool),live_factors=len(targets),live_quotes=len(chosen))
+            # Suppress a partial batch when the factor job or the quote feed is late.
+            if not ready or len(chosen)<.7*len(pool):
+                chosen={}
+            inputs=panel_view(root,m,session,(chosen,seed,names,caps,sectors,tags,stats,evidence),cutoff=now)
+            boards={n:close_board(root,m,session,n,200,inputs) for n in WINDOWS}
+            for old in tuple(LIVE_CACHE):
+                if old[1]==m:
+                    LIVE_CACHE.pop(old,None)
+            LIVE_CACHE[key]=(stamp,boards)
+        else:
+            boards=cached[1]
+        result=boards[days]
+        return dict(result,limit=limit,markets={m:result['markets'][m][:limit]},price_mode='intraday')

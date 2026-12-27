@@ -1,0 +1,13 @@
+[Unit]
+Description=Warm US stock adjustment factors before ranking and collect new names
+
+[Timer]
+OnCalendar=Tue..Sat *-*-* 00:15:00 Asia/Shanghai
+OnCalendar=Tue..Sat *-*-* 06:00:00 Asia/Shanghai
+OnCalendar=Tue..Sat *-*-* 08:10:00 Asia/Shanghai
+Persistent=false
+AccuracySec=30s
+Unit=trade-adjustments@US.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Collect dated corporate actions for Trade_db (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Trade_db
+ExecStart=/root/.pyenv/versions/3.12.12/bin/python3 /root/Trade_db/scripts/refresh_adjustment_sources.py --market %i --budget 800 --limit 2500
+Nice=12
+TimeoutStartSec=900
+MemoryMax=280M
+Environment=OPENBLAS_NUM_THREADS=1
+UMask=0077
+NoNewPrivileges=true

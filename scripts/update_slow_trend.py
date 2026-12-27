@@ -60,6 +60,13 @@ def _publish(folder,m,end,book):
 
 
 def _proofs(folder,m,end,existing):
+    last=forward_book.frozen_session(folder,m,end,'slow-7')
+    if last is not None:
+        if existing.get('version')=='slow-7' and forward_book.publication(last)[0]!=existing:
+            raise ValueError('slow-7 display differs from publication')
+        return {r['symbol']:r.get('institution_evidence') for r in last['candidates']}
+    if existing.get('version')=='slow-7' and existing.get('session_date')==str(end):
+        raise ValueError('missing original slow-7 book')
     prev=forward_book.frozen_session(folder,m,end,'slow-6')
     if prev is not None:
         if existing.get('version')=='slow-6' and forward_book.publication(prev)[0]!=existing:
@@ -83,7 +90,7 @@ def _proofs(folder,m,end,existing):
 
 def _carry_display(board,existing):
     """Retain disclosed holdings chips after scoring. Never feed them back into rank."""
-    if (existing.get('version') not in ('slow-5','slow-6') or existing.get('market')!=board['market']
+    if (existing.get('version') not in ('slow-5','slow-6','slow-7') or existing.get('market')!=board['market']
             or existing.get('session_date')!=board['session_date']):
         return
     groups=('items','jump','swing')
@@ -186,6 +193,8 @@ def update(folder,m,*,online=False):
             traceback.print_exc()
     from modules.monitor.research_themes import enrich_clues
     enrich_clues(folder,data,end)
+    from modules.monitor.adjusted_ranking import prepare
+    prepare(ROOT,data,end,online=online)
     from modules.monitor.equity_signals import recent
     try:
         data['tracking']=recent(folder,data)

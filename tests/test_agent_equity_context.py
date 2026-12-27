@@ -48,6 +48,12 @@ class TestEquityContext(unittest.TestCase):
             if i<6:
                 r['prices'][-1]=r['prices'][-2]*(1+[.1,.05,.04,.02,-.01,-.03][i])
             data['rows'].append(r)
+        from modules.monitor import adjustment_sources as factors, adjusted_ranking
+        end=date.fromisoformat(data['session_date'])
+        factors._save(self.root,'HK',end,{r['symbol']:dict(market='HK',symbol=r['symbol'],
+             session_date=str(end),source=factors.SOURCES['HK'],checked_at='2026-12-24T17:30:00+08:00',
+             factors=[['2026-01-06',1,0]]) for r in data['rows']})
+        adjusted_ranking.prepare(self.root,data,end)
         capture=[]
         board=rank(data,lambda *_:{},capture)
         board['generated_at']='2026-12-24T18:00:00+08:00'

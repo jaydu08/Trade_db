@@ -215,6 +215,8 @@ def context(root: Path, data: dict, end: date, *, cutoff=None) -> dict:
             out[sym] = _empty(end, str(exc))
         except INVALID:
             out[sym] = _empty(end, 'invalid_history')
+    from modules.monitor import long_supplement
+    long_supplement.apply(root,data,end,out,cutoff)
     return out
 
 

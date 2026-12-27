@@ -5,6 +5,7 @@ from statistics import median, mean
 import json
 
 from modules.monitor.equity_signals import leave_out
+from modules.monitor.adjusted_ranking import prices as chart
 
 RISKS = ('趋势破坏','突破失败','独立走弱','行业退潮','放量滞涨','加速过热')
 CONFIRM = ('回调转强','突破确认','持续独强','趋势启动','独立走强')
@@ -24,7 +25,7 @@ def percentile(values,x):
 
 
 def paths(data,rows):
-    prices={a['symbol']:a['prices'] for a in data['rows']}
+    prices={a['symbol']:chart(a) for a in data['rows']}
     sectors=defaultdict(list)
     weekly={}
     daily={}
@@ -187,13 +188,13 @@ def annotate(data,rows,selected,universe,tracks):
         if a['volume'][-1]<=0:
             continue
         last=prior.get(s,[])
-        p=a['prices']
+        p=chart(a)
         move=r['return_5s']
         vol=r['turnover_5v20']
         peer=r['peer_excess_5s_pp']
         z=r['residual_z']
         known=s in tracks.get('shown',()) or any(t in CONFIRM+('趋势回调',) for t in last)
-        reasons=phase(p,a['volume'],known,last)
+        reasons=phase(p,None if a.get('volume_break') else a['volume'],known,last)
         if '趋势破坏' in reasons and not known and (peer is None or peer> -2):
             reasons.pop('趋势破坏')
         if (themes.get(r['sector'])=='退潮' and move<0 and (s in ranked or last or s in tracks.get('shown',()))):

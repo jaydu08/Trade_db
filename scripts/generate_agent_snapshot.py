@@ -262,7 +262,68 @@ def immutably_create(path, data):
             os.unlink(temporary)
 
 
+def qfq_enabled(root):
+    from modules.monitor.adjusted_ranking import enabled
+    return enabled(root)
+
+
+def qfq_records(root, market, end, now):
+    from modules.monitor.adjustment_sources import load
+    return load(root, market, end, cutoff=now)
+
+
+def qfq_closes(record, points):
+    """Apply one session's verified factor history before testing large price changes."""
+    from modules.monitor.adjusted_ranking import vector
+    if not record:
+        return {}, 'qfq_factor_unavailable'
+    days, raw = zip(*points)
+    adjusted = vector(record, days, raw)
+    if not adjusted:
+        return {}, 'qfq_window_unverified'
+    if any(not .52 < b/a < 1.90 for a, b in zip(adjusted, adjusted[1:])):
+        return {}, 'qfq_price_jump'
+    return dict(zip(days, adjusted)), None
+
+
+def _qfq_daily_returns(db, market, symbol, end, price, record, now):
+    """Anchor to actual exchange sessions. US archive keys alone cannot date a close."""
+    from modules.monitor.slow_trend import sessions
+    result = dict.fromkeys(('1d', '3d', '7d'))
+    if not record:
+        return result
+    dates = sessions(market, end, 8)
+    if dates[-1] != end:
+        return result
+    rows = db.execute(
+        'SELECT date,close,source,updated_at FROM trenddailybar WHERE market=? AND symbol=? '
+        'AND date BETWEEN ? AND ? AND close>0',
+        (market, symbol, str(dates[0]), str(end + timedelta(days=int(market == 'US')))))
+    history = {end: price}
+    for row in rows:
+        stamp = _archive_checked_at(row['updated_at'])
+        if not stamp or stamp > now:
+            continue
+        day = archived_session(market, row['date'], row['source'])
+        if day not in dates[:-1]:
+            continue
+        value = number(row['close'])
+        if day in history and value != history[day]:
+            history[day] = None
+        else:
+            history[day] = value
+    for count in (1, 3, 7):
+        base = dates[-count-1]
+        if not history.get(base):
+            continue
+        adjusted, reason = qfq_closes(record, ((d, history[d]) for d in dates[-count-1:] if d in history))
+        if not reason:
+            result[f'{count}d'] = round((adjusted[end] / adjusted[base] - 1) * 100, 3)
+    return result
+
+
 def bar_returns(db, market, symbol, latest_date, latest_close):
+    """Compatibility only for archives created before the QFQ rollout."""
     rows = db.execute(
         "SELECT date, close FROM trenddailybar WHERE market=? AND symbol=? AND date<? "
         "AND close>0 ORDER BY date DESC LIMIT 50", (market, symbol, latest_date)
@@ -285,7 +346,7 @@ def bar_returns(db, market, symbol, latest_date, latest_close):
     return result
 
 
-def stock_snapshot(root, now):
+def stock_snapshot(root, now, *, include_legacy_lists=True):
     ledger = root / "data/ledger.db"
     activity = read_json(root / "data/market_activity_stock.json", [])
     activity = activity if isinstance(activity, list) else []
@@ -302,6 +363,7 @@ def stock_snapshot(root, now):
         with closing(readonly_db(meta)) as meta_db:
             for row in meta_db.execute("SELECT symbol,asset_type FROM asset"):
                 catalog[str(row["symbol"])] = row["asset_type"]
+    adjusted = qfq_enabled(root)
     with closing(readonly_db(ledger)) as db:
         for market in CURRENCY:
             closure = closed_reason(market, now.date()) if market in ('CN', 'HK') else None
@@ -357,16 +419,31 @@ def stock_snapshot(root, now):
                                closure_reason=closure,
                                source="Trade_db ledger.db", quality="partial", stale=old,
                                missing_reason=None if latest else "no valid close"))
+            if not include_legacy_lists:
+                # The published anomaly scan has its own, independent universe. Avoid
+                # recomputing unused returns and emitting limitations about a different list.
+                continue
             candidates = []
+            end = date.fromisoformat(session)
+            factors = qfq_records(root, market, end, now) if adjusted else {}
             for symbol, bar in latest.items():
                 price = number(bar["close"])
                 if not price:
                     continue
-                returns = bar_returns(db, market, symbol, source_date, price)
-                if symbol in rank_change:
+                record = factors.get(amount_symbol(market, symbol))
+                if adjusted:
+                    stamp = _archive_checked_at(bar['updated_at'])
+                    if not stamp or stamp > now or archived_session(market, source_date, bar['source']) != end:
+                        continue
+                    returns = _qfq_daily_returns(db, market, symbol, end, price, record, now)
+                else:
+                    returns = bar_returns(db, market, symbol, source_date, price)
+                supplied = rank_change.get(symbol) is not None
+                if supplied:
                     returns["1d"] = rank_change[symbol]
                 board_item = board_by_symbol.get(symbol)
                 if board_item and number(board_item.get("change_pct")) is not None:
+                    supplied = True
                     returns["1d"] = number(board_item["change_pct"])
                 asset_type, type_source = classify_stock_asset(symbol, bar["name"], catalog.get(symbol), market)
                 if asset_type in ("ETF","LEVERAGED_ETF","PREFERRED","CLOSED_END_FUND"):
@@ -385,8 +462,15 @@ def stock_snapshot(root, now):
                             source="TG daily selected board" if board_item else f"TrendDailyBar:{bar['source']}",
                             quality="partial", stale=old,
                             ranking_method="observed_return_not_volatility_standardized")
+                if adjusted:
+                    item.update(price_adjustment='provider_session_return' if supplied else 'qfq',
+                                return_basis={k: ('provider_session_return' if supplied and k == '1d'
+                                                else 'qfq' if v is not None else None) for k, v in returns.items()},
+                                adjustment_source=record.get('source') if record else None)
                 candidates.append((item, symbol in board_by_symbol))
             def primary_return(item):
+                if adjusted:
+                    return item['returns_pct']['1d']
                 return next((item["returns_pct"][key] for key in ("1d", "3d", "7d")
                              if item["returns_pct"][key] is not None), None)
             positives = [(i, selected) for i, selected in candidates if primary_return(i) is not None and primary_return(i) > 0]
@@ -593,6 +677,7 @@ def stock_anomaly_snapshot(root, now):
     scan_dir = Path(os.getenv('AGENT_MARKET_SCAN_DIR') or root / 'data/agent_market_scan')
     scan = read_json(scan_dir / f'{now.date().isoformat()}.json', {})
     scanned = scan.get('markets', {}) if isinstance(scan, dict) else {}
+    adjusted = qfq_enabled(root)
     up, down, relative_up, relative_down, coverage = [], [], [], [], []
     if not ledger.exists():
         return up, down, relative_up, relative_down, [dict(market=m, quality='missing',
@@ -656,20 +741,46 @@ def stock_anomaly_snapshot(root, now):
                     'SELECT symbol FROM trendseedpool WHERE market=? AND date>=?', (market, seed_cutoff))} if seed_cutoff else set()
                 source_count = len(seeds | set(by_symbol))
                 inferred = max((archived_session(market,archive,b['source']) for b in by_symbol.values()),default=None)
+                factors = qfq_records(root, market, inferred, now) if adjusted and inferred else {}
                 verified_payload = read_json(root / f'data/agent_us_closes/{inferred}.json',{})
                 verified_quotes = {r['symbol']:r for r in verified_payload.get('items',[])}
                 for symbol, bar in by_symbol.items():
                     price = number(bar['close'])
                     verified_quote = verified_quotes.get(symbol) or {}
-                    if verified_quote and price and abs(price-verified_quote['price']) > max(.01,price*.00001):
+                    if adjusted:
+                        stamp = _archive_checked_at(bar['updated_at'])
+                        if (not stamp or stamp > now or inferred != us_last_completed(now)
+                                or archived_session(market, archive, bar['source']) != inferred):
+                            excluded['outside_session_or_cutoff'] = excluded.get('outside_session_or_cutoff', 0) + 1
+                            continue
+                        if verified_quote and (verified_payload.get('session_date') != str(inferred)
+                                or verified_quote.get('session_date', str(inferred)) != str(inferred)
+                                or number(verified_quote.get('change_pct')) is None
+                                or not number(verified_quote.get('price'))
+                                or not _us_price_timing_ok(dict(session_date=str(inferred),
+                                     source_checked_at=verified_quote.get('collected_at'),
+                                     observed_at=verified_quote.get('observed_at')), bar, now)):
+                            verified_quote = {}
+                    if verified_quote and price and abs(price-float(verified_quote['price'])) > max(.01,price*.00001):
                         excluded['verified_close_conflict'] = excluded.get('verified_close_conflict',0)+1
                         continue
-                    change = verified_quote.get('change_pct') if verified_quote else bar_returns(db, market, symbol, archive, price)['1d'] if price else None
+                    basis = 'provider_session_return'
+                    if verified_quote:
+                        change = number(verified_quote.get('change_pct'))
+                    elif adjusted:
+                        basis = 'qfq'
+                        record = factors.get(amount_symbol(market, symbol))
+                        if not record:
+                            excluded['qfq_factor_unavailable'] = excluded.get('qfq_factor_unavailable', 0) + 1
+                            continue
+                        change = _qfq_daily_returns(db, market, symbol, inferred, price, record, now)['1d']
+                    else:
+                        change = bar_returns(db, market, symbol, archive, price)['1d'] if price else None
                     if change is None:
                         excluded['insufficient_1d_history'] = excluded.get('insufficient_1d_history', 0) + 1
                         continue
                     rows.append(dict(symbol=symbol, name=bar['name'], price=price,
-                                     change_pct=change, observed_at=verified_quote.get('observed_at'),
+                                     change_pct=change, return_basis=basis, observed_at=verified_quote.get('observed_at'),
                                      source_checked_at=verified_quote.get('collected_at') or utc_naive_iso(bar['updated_at']),
                                      provider=f"TrendDailyBar:{bar['source']}", price_type='archived_latest'))
             amounts = session_turnover(root, market, [now.date()],
@@ -726,6 +837,11 @@ def stock_anomaly_snapshot(root, now):
                             ranking_method='observed_1d_return_not_zscore',
                             quality='partial', stale=False,
                             missing_reason='price adjustment or exact exchange not confirmed')
+                if adjusted:
+                    item.update(price_adjustment=row.get('return_basis', 'provider_session_return'),
+                                missing_reason='exact exchange not confirmed')
+                    if item['price_adjustment'] == 'qfq':
+                        item['adjustment_source'] = factors[amount_symbol(market, symbol)]['source']
                 if market in ('CN','HK'):
                     # Existing quote and dated archive have priority over the supplementary feed.
                     bar_stamp = utc_naive_iso(bar['updated_at']) if bar else None
@@ -974,7 +1090,8 @@ def macro_snapshot(root, now):
 
 
 def build_snapshot(root, crypto_db, now):
-    markets, legacy_up, legacy_down, stock_health, limitations = stock_snapshot(root, now)
+    adjusted = qfq_enabled(root)
+    markets, _, _, stock_health, limitations = stock_snapshot(root, now, include_legacy_lists=not adjusted)
     context = read_json(root / 'data/agent_market_context' / f'{now.date().isoformat()}.json', {})
     for market in markets:
         segment = context.get('markets', {}).get(market['market'], {})
@@ -1016,13 +1133,17 @@ def build_snapshot(root, crypto_db, now):
                                        trend_score=number(item.get('trend_score')),
                                        selection_source='TG daily selected board',
                                        session_date=market['session_date']))
-            if item.get('strategy_version')=='daily-7':
+            if adjusted:
+                trend_selected[-1]['price_adjustment'] = 'provider_session_return'
+            if item.get('strategy_version') in ('daily-7','daily-8'):
                 trend_selected[-1].update({k:item.get(k) for k in (
                     'strategy_version','peer_sector','peer_count','peer_excess_pp','peer_missing_reason',
                     'relative_strength_pct','relative_strength_basis')})
     crypto, crypto_health, crypto_limits = crypto_snapshot(crypto_db, now)
     macro, crypto_activity, macro_health = macro_snapshot(root, now)
     limitations.extend(crypto_limits)
+    if adjusted:
+        limitations.append('股票 provider_session_return 采用供应商当日参考涨跌幅。历史收盘价计算收益使用同日核验前复权 qfq，缺因子不回退。成交额按原收盘价核验。')
     limitations.extend(["Trend Selection与独立Market Anomaly Scan分开；后者仅为可观测样本的真实1日涨跌幅，不是全市场或Z-score",
                         "加密 CEX 仅覆盖 Binance USDT 现货/永续按 24h 成交额各前 150；链上仅覆盖已发现合约，安全通过不保证可卖出",
                         "指数、独立全量供应商市场枚举广度、Trend候选池统计分开；广度不是交易所认证全市场统计，缺失或日期无法核验时保持null；美股采用上一已完成纽约交易日",

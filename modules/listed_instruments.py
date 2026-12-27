@@ -13,6 +13,7 @@ from modules.monitor.global_etf_universe import ASSET_META
 # Short source identifiers keep the same evidence affordable in every snapshot.
 SOURCES = {
     'AdvisorShares MSOS': 'https://advisorshares.com/etfs/MSOS/',
+    'Grayscale GBTC': 'https://etfs.grayscale.com/gbtc',
     'Fidelity FETH (ETP)': 'https://www.fidelity.com/etfs/find-an-etf',
     'Direxion GUSH/DRIP': 'https://www.direxion.com/product/daily-sp-oil-gas-exp-prod-bull-bear-2x-etfs',
     'Amplify SILJ': 'https://amplifyetfs.com/SILJ/',
@@ -31,6 +32,7 @@ SOURCES = {
 
 _US = {
     'MSOS': ('ETF', 'AdvisorShares MSOS'),
+    'GBTC': ('ETF', 'Grayscale GBTC'),
     'FETH': ('ETF', 'Fidelity FETH (ETP)'),
     'SILJ': ('ETF', 'Amplify SILJ'),
     'GUSH': ('LEVERAGED_ETF', 'Direxion GUSH/DRIP'),

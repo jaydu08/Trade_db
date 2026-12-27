@@ -7,6 +7,7 @@ import logging
 import math
 from statistics import median
 
+from modules.monitor.adjusted_ranking import panel_view
 from modules.monitor.market_board import VENUES, close_board, load_panel, peer_stats, period_base
 from modules.monitor.sector_rotation import sector_rotation
 from modules.monitor.equity_signals import TAGS
@@ -119,7 +120,8 @@ def public_slow(book):
             for r in group:
                 sources=source_rows[r['symbol']].get('cash_provider') or []
                 r['observed_usd_sessions_by_source']=dict(Counter(s for s in sources[-40:] if s))
-    return dict(version=VERSION,methods_revision=book['data'].get('methods_revision'),session_date=book['data']['session_date'],
+    return dict(version=VERSION,price_basis=book['data'].get('price_basis'),
+                adjustment_source=book['data'].get('adjustment_source'),methods_revision=book['data'].get('methods_revision'),session_date=book['data']['session_date'],
                 generated_at=book['generated_at'],eligible=totals,**groups)
 
 
@@ -283,7 +285,7 @@ def market_context(root,snapshot,m,days,now):
         return missing(m,end,base,reason)
     slow=public_slow(book)
     capture={}
-    inputs=load_panel(root,m,end,cutoff=now,frozen_history=book['data'])
+    inputs=panel_view(root,m,end,load_panel(root,m,end,cutoff=now,frozen_history=book['data']),cutoff=now)
     from modules.ingestion.sector_overlay import add_labels
     for group in ('steady','jump','swing'):
         add_labels(slow[group],inputs[4])
@@ -316,13 +318,16 @@ def market_context(root,snapshot,m,days,now):
                       missing_reason=info.get('missing_reason') if info else 'not_tracked_at_freeze')
     themes=book.get('publication',{}).get('themes',[])
     counts=book.get('publication',{}).get('counts',{})
-    detail.update(themes_5s=themes,focus_risks=focus,
-                  prior_leaders={k:counts.get(k) for k in ('tracked_count','tracked_missing','cached_reserve')},rotation=rotation,signals=signals,forward_evaluation=evaluation(root,m,end,now),signal_history=dict(
+    detail.update(price_basis=meta['price_basis'],adjustment_source=meta.get('adjustment_source'),
+                  missing_adjustment=meta['counts'].get('missing_adjustment',0),themes_5s=themes,focus_risks=focus,
+                  prior_leaders={k:counts.get(k) for k in ('tracked_count','tracked_missing','tracked_volume','tracked_price_only','tracked_full','cached_reserve')},rotation=rotation,signals=signals,forward_evaluation=evaluation(root,m,end,now),signal_history=dict(
         prior_sessions=history.get('prior_sessions',[]),lookback_sessions=history.get('lookback_sessions',20),
         missing_reason=history.get('missing_reason'),by_symbol=previous))
     issues=[]
     if detail['peer_comparable']<meta['counts']['valid']:
         issues.append('some_industries_missing_or_below_minimum')
+    if detail.get('missing_adjustment') or counts.get('adjustment_missing'):
+        issues.append('missing_adjustment_evidence')
     if counts.get('tracked_missing'):
         issues.append('prior_leaders_incomplete')
     if any(x['coverage']!='full' for x in focus.values()):
@@ -366,7 +371,7 @@ def build(root,snapshot,days,*,preview=False):
             markets[m]=missing(m,end,period_base(m,end,days),'invalid_or_unavailable_inputs')
     states={r['quality'] for r in markets.values()}
     quality=next(iter(states)) if len(states)==1 else 'partial'
-    return dict(schema_version='1.2',cross_market_clues=cross_market(markets),snapshot_id='equity-'+snapshot['snapshot_id'],
+    return dict(schema_version='1.3',cross_market_clues=cross_market(markets),snapshot_id='equity-'+snapshot['snapshot_id'],
                 parent_snapshot_id=None if preview else snapshot['snapshot_id'],
                 generated_at=snapshot['generated_at'],archive_date=snapshot['archive_date'],
                 run_kind='standalone_preview' if preview else snapshot.get('run_kind','scheduled'),
@@ -375,7 +380,7 @@ def build(root,snapshot,days,*,preview=False):
                 quality=quality,stale=any(v['stale'] for v in markets.values()),markets=markets,
                 methodology=dict(scope='Trend close equity candidates, not full market. All signed returns before display limits.',
                     source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares holdings, mapped Eastmoney and Yahoo equity sectors. US missing historical closes only: Tencent or Yahoo daily USD, same ticker and at least 3 matching closes including latest at ingestion. A/H cash turnover from the existing panel, BaoStock, HKEX and unadjusted Eastmoney daily bars.',
-                    price_basis='price change only; adjustment not unified. No dividend reinvestment.',
+                    price_basis='qfq where explicitly marked: session-anchored forward adjustment. No dividend reinvestment. Provider daily screen moves are separate.',
                     sector_resonance='n>=5, up>n/2 and median return > max(0,market median). UI shows first 3.',
                     peer_includes_self=False,sector_excess_pp='stock return minus median of at least five other stocks in its sector, percentage points',
                     sector_percentile='midrank among other peers 0..100, including flat and negative returns',
@@ -383,7 +388,7 @@ def build(root,snapshot,days,*,preview=False):
                     us_turnover='USD vendor notional, not audited consolidated turnover. Tencent regular closes first, Sina only on missing historical sessions with independently checked volume and prices. Slow 40-session observations may combine vendors. Never infer cash flow from traded value.',
                     rotation='Adjacent windows, same members frozen at cutoff. Require >=5 peers, >=60% overlap. Partial coverage is not full-market breadth.',
                     relative_patterns='Up and peer P80+ against falling or resonating sector. Down and P20- in resonating sector. Defensive if loss no more than half a falling pool median. Up to five per pattern.',
-                    forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=same-pool slow-6 steady. momentum_20s=raw 20-session leaders. onset=verified new tag absent in previous five observed sessions. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified. Matched spread uses only complete same-sector control pairs fixed at signal time (cap within 2x, same-day cash within 3x), gross percentage points. Non-overlapping windows scheduled before observing exits.',
+                    forward_evaluation='5/20/60 trading sessions from next close. Gross returns at exit-date qfq vintage. Reference=slow-6 scoring on the adjusted pool. momentum_20s=qfq 20-session leaders. onset=verified new tag absent in previous five observed sessions. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified. Matched spread uses only complete same-sector control pairs fixed at signal time (cap within 2x, same-day cash within 3x), gross percentage points. Non-overlapping windows scheduled before observing exits.',
                     evidence='Supplementary iShares classifications use holdings dates. Mapped vendor industries use the matched quote session, not issuer release dates. Missing or ambiguous labels stay null. Supplemental labels never rescore an existing frozen ranking. Amount sources count both endpoints of each pair.',
                     breadth='amount_share_pct compares end sessions only across classified names with both reported amounts. Not full-window turnover. high20_breakouts uses 21 complete closes. Missing coverage is null.',
                     signals='Independent slow universe. 5s=5 completed sessions; volume_ratio=median share volume last 5 / prior 20 sessions; rank change vs previous 5 sessions. Breakout and pullback are research leads.',
@@ -391,7 +396,7 @@ def build(root,snapshot,days,*,preview=False):
                     signal_history='Past observed tags within last 20 completed sessions for still-covered names. Price change since latest signal close, no claim of tradable performance. No prior observations means unknown. Price-only alerts outside ranks require 25 verified closes. Unobserved turnover and peer tests stay null.',
                     business_context='Dated labels and public filings. Profile hints are keyword matches from historical descriptions, not verified sectors or current catalysts.',
                     path='Jump if ex_best_pct (20 calendar day compounded return without largest daily gain) < half full return, swing takes priority. positive_weeks counts 4 disjoint five-session blocks.',
-                    industry_percentile='slow-7 compares first 39 and last 20 disjoint session returns against >=5 other peers. Displayed 20d/60d are calendar returns.',
+                    industry_percentile='slow-8 compares first 39 and last 20 disjoint session returns against >=5 other peers. Displayed 20d/60d are calendar returns.',
                     stages='Fixed latest session regardless of report period. peer_wins_4w counts 4 disjoint 5-session blocks above other peers. defense_pp is average excess on >=4 falling market-median sessions out of 20. Unknown = no consecutive comparison.',
                     themes_5s='Same pool and sectors, recent vs preceding five sessions. Breadth rises by >=20pp into resonance for expansion. Weakness after resonance with breadth down >=20pp or negative excess = fading.',
                     long_context='Separately verified adjusted 120/250 trading sessions, background only. Not used for ranking.',

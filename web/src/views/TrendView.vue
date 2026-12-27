@@ -159,6 +159,10 @@ interface TrendCacheEntry {
   themes?: MarketTheme[]
   trackedCount?: number
   trackedMissing?: number
+  trackedVolume?: number
+  trackedPrice?: number
+  basis?: string
+  lastClose?: boolean
   asof?: string
   pending?: boolean
   valid?: number
@@ -441,6 +445,9 @@ async function fetchTrend(force = false) {
       version: res.data.version,
       themes: res.data.meta?.[market]?.themes,
       trackedCount: res.data.meta?.[market]?.tracked_count,
+      trackedVolume: res.data.meta?.[market]?.counts?.tracked_volume,
+      trackedPrice: res.data.meta?.[market]?.counts?.tracked_price_only,
+      basis: res.data.meta?.[market]?.price_basis, lastClose: res.data.price_mode==='last_close',
       trackedMissing: res.data.meta?.[market]?.tracked_missing,
       asof: res.data.meta?.[market]?.session_date, pending: res.data.meta?.[market]?.pending,
       valid: res.data.meta?.[market]?.counts?.ranking_pool ?? res.data.meta?.[market]?.counts?.valid, base: res.data.meta?.[market]?.baseline_date,
@@ -481,7 +488,7 @@ const profileCounts = computed(() => ({
   swing: currentCache.value?.swingCount,
 }))
 const staged = computed(() => activeMode.value === 'slow' &&
-  (currentCache.value?.version === 'slow-7' || !!currentCache.value?.themes || !!currentCache.value?.signals?.some(r => r.stage)))
+  (currentCache.value?.version === 'slow-8' || !!currentCache.value?.themes || !!currentCache.value?.signals?.some(r => r.stage)))
 const changesUnknown = computed(() => !!currentCache.value?.signals?.length &&
   currentCache.value.signals.every(row => row.change === 'unknown'))
 const emptyText = computed(() => {
@@ -749,8 +756,8 @@ function handleSortChange(payload: any) {
                    :market="labels[activeMarket]" :loading="loading" :failure="failure" />
     <template v-else>
     <div class="scope">
-      <b>{{ labels[activeMarket] }} · {{ activeMode==='slow' ? (signalFilter || profiles[profile]) : live ? '盘中参考' : '收盘榜' }}</b>
-      <span v-if="currentCache?.asof">{{ currentCache.base ? currentCache.base+' → ' : '' }}{{ currentCache.asof }}</span>
+      <b>{{ labels[activeMarket] }} · {{ activeMode==='slow' ? (signalFilter || profiles[profile]) : live ? (currentCache?.lastClose ? '最近收盘' : '盘中参考') : '收盘榜' }}</b>
+      <span v-if="currentCache?.asof">{{ currentCache.base ? currentCache.base+' → ' : '' }}{{ currentCache.asof }}{{ currentCache.basis==='qfq'?' · 前复权':'' }}</span>
       <button v-if="compact && activeMode==='slow'" class="refresh-btn" :disabled="isRefreshingCurrent" @click="fetchTrend(true)">{{ isRefreshingCurrent ? '更新中' : '刷新' }}</button>
       <span v-if="showingSignals && currentCache?.signals">展示 {{ totalItems }} 只 · 含慢趋势榜外候选</span>
       <span v-else-if="currentCache?.valid">有效 {{ currentCache.valid }} 只 · {{ activeMode==='slow' ? '合计达标' : '上涨' }} {{ currentCache.eligible }} 只 · 展示 {{ totalItems }} 只</span>
@@ -774,8 +781,8 @@ function handleSortChange(payload: any) {
     </div>
     <details class="slow-help" v-if="activeMode==='hot'">
       <summary>{{ live ? '盘中数据如何解读？' : '涨幅、强度与排序口径' }}</summary>
-      <p v-if="live">原实时算法，更新价格可能来自不同盘口时刻，使用原趋势分，不能和收盘榜直接比较。</p>
-      <p v-else>按自然日回溯，休市取前一个交易日。仅展示起止日齐全且上涨的标的，强度按同窗口全部有效样本计算。按本期涨幅排名，评分为同池涨幅百分位。成交额和上榜次数只作参考。剔除自身后有至少 5 只同行，才显示相对同行涨幅。价格未统一复权，留意分红和拆股。仅覆盖归档样本，长周期可含通过收盘校验的 Yahoo 日线，180 日覆盖较窄。</p>
+      <p v-if="live">交易中按同一交易日的最新可用价格与前复权基准价比较，更新时刻可能不同。休市时显示最近完整收盘。</p>
+      <p v-else>按自然日回溯，休市取前一个交易日。仅展示起止日齐全且上涨的标的，强度按同窗口全部有效样本计算。按本期涨幅排名，评分为同池涨幅百分位。成交额和上榜次数只作参考。剔除自身后有至少 5 只同行，才显示相对同行涨幅。历史收益按前复权计算，收盘价与成交金额保留市场原始单位。缺少复权证据时退出排名。仅覆盖归档样本，长周期可含通过收盘校验的 Yahoo 日线，180 日覆盖较窄。</p>
       <p v-if="!live && currentCache?.valid">行业标签覆盖 {{ currentCache.sectorCoverage ?? '—' }} / {{ currentCache.valid }} 只。行业共振要求组内至少 5 只，超过一半上涨且收益中位数高于零和同池中位数，按中位数取前 3 组。行业同涨仅描述样本，不参与热门榜打分。</p>
     </details>
     <details v-if="showingSignals" class="slow-help">
@@ -792,11 +799,11 @@ function handleSortChange(payload: any) {
     <details v-else-if="activeMode === 'slow'" class="slow-help">
       <summary>如何入选？</summary>
       <template v-if="staged">
-        <p v-if="currentCache?.trackedCount">近 20 个交易日上榜的 {{currentCache.trackedCount}} 只股票继续跟踪，其中 {{currentCache.trackedMissing}} 只缺少连续行情。离榜后仅有收盘价的股票只检查价格风险，不参与正式排名。</p>
+        <p v-if="currentCache?.trackedCount">近 20 个交易日上榜的 {{currentCache.trackedCount}} 只股票继续跟踪，其中 {{currentCache.trackedVolume ?? 0}} 只仅做价量检查，{{currentCache.trackedPrice ?? 0}} 只仅检查价格，{{currentCache.trackedMissing}} 只缺少可核验数据。离榜补全不影响排名。</p>
         <p>同池强度至少 P60，流动性至少 P20。近 20 个交易日、近 20 和 60 个自然日均须上涨，收盘不低于 20 日线，20 日线高于 60 日线至少 1%，距近 60 个交易日高点回撤不超过 15%。另筛选走势持续性。每组最多展示 10 只。</p>
         <p>强度占 40%，按最近 20 个交易日和此前 39 个交易日分别比较，至少有 5 只其他同行时纳入同行排名。持续性占 30%，稳定性占 20%，相对自身的成交额变化占 10%。绝对成交额用于筛选，机构持仓仅作参考。</p>
         <p>同行超额为近 5 个交易日涨幅减其他同行中位数，单位为百分点（pp）。近 4 段每段 5 个交易日，记录跑赢同行的段数。抗跌表现取近 20 个交易日同池下跌时的日均超额，至少需要 4 天下跌。可比样本不足时留空。</p>
-        <p>20 日和 60 日涨幅按自然日回溯，休市取此前交易日。高波动组优先识别深回撤、高波动和集中急涨。其余股票中，去掉最大涨幅日后近 20 个自然日收益不足原来一半的归跳涨型。点击公司名称查看信号依据和已核验的长期复权走势。短期价格未统一复权，留意分红和拆股。</p>
+        <p>20 日和 60 日涨幅按自然日回溯，休市取此前交易日。高波动组优先识别深回撤、高波动和集中急涨。其余股票中，去掉最大涨幅日后近 20 个自然日收益不足原来一半的归跳涨型。点击公司名称查看信号依据和已核验的长期复权走势。短期历史收益按前复权计算，收盘价与成交金额保留市场原始单位。缺少复权证据时退出排名。</p>
       </template>
       <template v-else>
       <p>近 40 个交易日最大回撤达到 25%，或近 20 个交易日对数收益均方根达到 4% 且处于同池最高一成，或有至少 3 天涨幅达到 8%，单列高波动。每组展示前 10 只。</p>
@@ -942,7 +949,8 @@ function handleSortChange(payload: any) {
     </template>
     <el-drawer v-model="narrativeVisible" :title="`${narrativeRow?.name || narrativeRow?.symbol || '公司'} · 公司脉络`" size="min(520px, 100vw)">
       <section v-if="narrativeTrend?.stage" class="trend-detail">
-        <p v-if="narrativeTrend.coverage==='price_only'">近期精选已离榜，仅核对了连续 25 个交易日的收盘价。</p>
+        <p v-if="narrativeTrend.coverage==='price_volume_only'">已核对连续价量，仅检查价格与成交量风险，未参与同行排名。</p>
+        <p v-if="narrativeTrend.coverage==='price_only'">只检查前复权价格风险，未使用成交量或同行比较。</p>
         <h3>{{ narrativeTrend.stage }} <span>{{ changeLabelFor(narrativeTrend) }}</span></h3>
         <p v-if="narrativeTrend.risk_flags.length" class="risk">风险提示　{{ narrativeTrend.risk_flags.join(' · ') }}</p>
         <p v-for="reason in narrativeTrend.reasons" :key="reason">{{ reason }}</p>

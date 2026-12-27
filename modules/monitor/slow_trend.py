@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from modules.monitor.equity_signals import robust_path, scan
+from modules.monitor.adjusted_ranking import prices as chart
 from modules.ingestion.tencent_quote import fetch_quotes, quote_code, volume_multiplier
 from modules.market_sessions import us_ticker
 from modules.market_sessions import us_last_completed, us_is_session, us_close_at, HK_HALF_DAYS
@@ -23,8 +24,8 @@ from scripts.agent_market_calendar import closed_reason
 
 BJT = ZoneInfo("Asia/Shanghai")
 TIERS = {"CN": (3000,800,200,100), "HK": (3000,800,200,100), "US": (2000,500,100,30)}
-VERSION = "slow-7"
-REVISION = "stages-peer-1"
+VERSION = "slow-8"
+REVISION = "stages-peer-qfq-2"
 FLOORS = ((4,10),(7,15),(10,20),(12,25))
 
 
@@ -137,6 +138,13 @@ def us_counters(symbols):
     return counters
 
 
+def _hkex_checkable(stamp,end):
+    # A closing auction tick needs independent HKEX price *and* cash evidence.
+    boundary=datetime.combine(end,datetime.min.time()).replace(hour=12 if end in HALF else 16)
+    return (stamp==boundary-timedelta(seconds=1)
+            or boundary+timedelta(minutes=8)<=stamp<boundary+timedelta(minutes=10))
+
+
 def closed_quote(quote,market,end,*,confirmed_daily=False):
     """HK auction stamps can precede the end of the closing window by two minutes."""
     try:
@@ -150,8 +158,7 @@ def closed_quote(quote,market,end,*,confirmed_daily=False):
     if market=='US':
         return stamp.time()>=us_close_at(end).time()
     if market=='HK' and quote.get('hkex_close_verified'):
-        boundary=datetime.combine(end,datetime.min.time()).replace(hour=12 if end in HALF else 16)
-        if stamp.replace(tzinfo=None)==boundary-timedelta(seconds=1):
+        if _hkex_checkable(stamp.replace(tzinfo=None),end):
             return True
     boundary=900 if market=='CN' else (12 if end in HALF else 16)*60+(8 if confirmed_daily else 10)
     return stamp.hour*60+stamp.minute>=boundary
@@ -213,13 +220,22 @@ def gather(root,m,end,previous=None):
             logging.getLogger(__name__).exception('US turnover cache write unavailable')
     if m=='HK':
         from modules.analysis.daily_peers import hkex_evidence
-        boundary=datetime.combine(end,datetime.min.time()).replace(hour=12 if end in HALF else 16)
-        candidates={s:q['price'] for s,q in quotes.items() if q.get('provider')=='Tencent'
-                    and q.get('timestamp')==str(boundary-timedelta(seconds=1)) and q.get('price')}
+        candidates={}
+        for s,q in quotes.items():
+            if q.get('provider')!='Tencent' or not q.get('price'):
+                continue
+            try:
+                stamp=datetime.fromisoformat(q['timestamp'])
+            except (ValueError,KeyError,TypeError):
+                continue
+            if stamp.tzinfo:
+                stamp=stamp.astimezone(BJT).replace(tzinfo=None)
+            if _hkex_checkable(stamp,end):
+                candidates[s]=q['price']
         confirmed=hkex_evidence(root,end,candidates,datetime.now(BJT)) if candidates else {}
         for s,(price,amount,source,checked) in confirmed.items():
             # The boundary volume is usable only with matching official turnover.
-            if abs((quotes[s].get('amount') or 0)-amount)<=1:
+            if (quotes[s].get('amount') or 0)>0 and abs(quotes[s]['amount']-amount)<=1:
                 quotes[s].update(amount=amount,hkex_close_verified=True,amount_source=source,
                                  hkex_checked_at=checked)
     same_day=sum((q.get('timestamp') or '')[:10]==str(end) and (q.get('price') or 0)>0 for q in quotes.values())
@@ -355,7 +371,7 @@ def features(data):
     indices = [max(i for i,d in enumerate(days) if d <= end-timedelta(days=n)) for n in (20,60)]
     result=[]
     for a in data['rows']:
-        p,v=a['prices'],a['volume']
+        p,v=chart(a),a['volume']
         if (not equity(a['symbol'],a['name'],m) or a['cap'] < TIERS[m][-1] or len(p)!=60 or len(v)!=60 or v[-1]<=0 or not all(math.isfinite(x) and x>0 for x in p)
                 or not all(math.isfinite(x) and x>=0 for x in v)
                 or any(not .55 < y/x < 1.8 for x,y in zip(p,p[1:]))):
@@ -373,7 +389,7 @@ def features(data):
         gains=[y/x-1 for x,y in zip(p[-21:],p[-20:])]
         jumps=sum(g>=.08 for g in gains)
         i=next(i for i,floor in enumerate(TIERS[m]) if a['cap']>=floor)
-        result.append(dict(symbol=a['symbol'],raw_symbol=a['symbol'],name=a['name'],sector=a['sector'],
+        result.append(dict(price_basis=data.get('price_basis'),symbol=a['symbol'],raw_symbol=a['symbol'],name=a['name'],sector=a['sector'],
             sector_source=a.get('sector_source'),sector_asof=a.get('sector_asof'),
             price=p[-1],price_date=str(end),market_cap=round(a['cap'],2),amount=a['amount'],
             tier=i,return_20d=r20,return_60d=r60,return_pct=r60,baseline_dates=[str(days[j]) for j in indices],
@@ -537,7 +553,7 @@ def rank(data, lookup, capture=None, *, frozen_proofs=None):
     steady,jump,swing=([r for r in previous if r['profile']==g] for g in ('steady','jump','swing'))
     if capture is not None:
         capture.extend(previous)
-    return dict(themes=data['themes'],version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
+    return dict(price_basis=data.get('price_basis'),adjustment_source=data.get('adjustment_source'),themes=data['themes'],version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
                 counts=dict(data['counts'],ranking_pool=len(rows),
                             cash20=sum(r['liquidity_basis']=='reported_20' for r in rows),
                             cash40=sum(r['turnover_ratio_basis']=='reported_40' for r in rows),sector_coverage=sum(bool(r['sector']) for r in rows),
@@ -563,6 +579,8 @@ def read_board(root, market, now):
                 add_labels(group,labels)
             meta[m]={k:board[k] for k in ('session_date','generated_at','counts')}
             meta[m]['themes']=board.get('themes',[])
+            meta[m]['price_basis']=board.get('price_basis')
+            meta[m]['adjustment_source']=board.get('adjustment_source')
             for k in ('tracked_count','tracked_missing'):
                 meta[m][k]=board['counts'].get(k)
             counts=meta[m]['counts']

@@ -44,7 +44,7 @@ def _pick(row, fields):
     return {k: row[k] for k in fields if k in row}
 
 
-_HISTORY_FIELDS = ('market', 'session_date', 'counts', 'rows', 'sector_map', 'volume_schema', 'methods_revision')
+_HISTORY_FIELDS = ('price_basis','adjustment_source','market', 'session_date', 'counts', 'rows', 'sector_map', 'volume_schema', 'methods_revision')
 _BOARD_FIELDS = """
 symbol raw_symbol name sector sector_source sector_asof price price_date market_cap amount tier
 return_20d return_60d return_pct baseline_dates liquidity volume_ratio liquidity_basis turnover_ratio_basis
@@ -53,7 +53,7 @@ above_days spark return_5s previous_5s prior_40s breakout turnover_5v20 residual
 peer_count industry_percentile liquidity_percentile base_score flags risk_percentile profile
 inst_factor inst_label inst_change_pp inst_delta_abs inst_delta_pct inst_start_value inst_end_value
 inst_start_date inst_end_date inst_metric_unit inst_date inst_source inst_text inst_direction
-capital_signal_score inst_used trend_score catalyst_tags score_rank legacy_rank
+price_basis capital_signal_score inst_used trend_score catalyst_tags score_rank legacy_rank
 """.split()
 _PROOF_FIELDS = ('asof','key','delta','source')
 _SIGNAL_FIELDS = ('symbol','name','price','sector','return_20d','return_60d','return_5s',
@@ -96,12 +96,12 @@ def freeze(folder, data, board, candidates, *, publish=False):
     path = folder/'research'/data['market']/f"{data['session_date']}.{VERSION}.json.gz"
     if path.is_file():
         return
-    clean = _pick(data, ('market', 'session_date', 'counts', 'sector_map', 'classifications',
+    clean = _pick(data, ('price_basis','adjustment_source','market', 'session_date', 'counts', 'sector_map', 'classifications',
                          'legacy', 'legacy_groups', 'signals', 'tracking', 'methods_revision', 'volume_schema',
                          'control_universe','simple_20s','v6_groups','observed','states','follow_results','public_follow'))
     clean['rows'] = [_pick(r, ('symbol', 'name', 'sector', 'sector_source', 'sector_asof',
                                'cap', 'amount', 'amount_timestamp','hkex_checked_at', 'prices', 'volume', 'cash_observed',
-                               'cash_provider', 'cash_checked_at')) for r in data['rows']]
+                               'cash_provider', 'cash_checked_at','qfq','factor_checked_at','volume_break')) for r in data['rows']]
     fields = ('symbol', 'trend_score', 'score_rank', 'profile', 'components', 'flags',
               'institution_evidence', 'legacy_rank')
     book = dict(version=VERSION, generated_at=board['generated_at'], data=clean,
@@ -118,6 +118,7 @@ def freeze(folder, data, board, candidates, *, publish=False):
         book['publication'] = {key:[_display_row(row) for row in board[key]]
                                for key in ('items','jump','swing')}
         book['publication']['themes'] = board.get('themes',[])
+        book['publication'].update(_pick(board,('price_basis','adjustment_source')))
         book['publication']['counts'] = {k:v for k,v in board['counts'].items() if type(v) is int}
     # Commit matches with the signal. Never reconstruct controls for a historic frozen book.
     # Current ranking code supplies the exact post-feature pool. A present
@@ -332,7 +333,7 @@ def _compact(book):
             closes.setdefault(hit['symbol'],hit['price'])
     record = dict(version=book['version'], generated_at=book['generated_at'], market=data['market'],
                   session_date=data['session_date'], groups=_groups(book), prices=closes, gaps=gaps)
-    record.update(_pick(data, ('methods_revision', 'controls', 'control_method')))
+    record.update(_pick(data, ('price_basis','methods_revision', 'controls', 'control_method')))
     return record
 
 
@@ -356,6 +357,10 @@ def _panel(folder, market, end=None):
         record = _read(obs) if obs.exists() else _compact(_read(path))
         if (record['version'], record['market'], record['session_date']) != (VERSION, market, str(d)):
             raise ValueError('foreign observation in forward book')
+        if record.get('price_basis')=='qfq':
+            cutoff=datetime.fromisoformat(record['generated_at'])
+            # Only the exit cohort needs these factors, and only at evaluation.
+            record['factor_vintage']=(folder.parent.parent,market,d,cutoff)
         panel[d] = record
     return panel
 
@@ -471,14 +476,14 @@ def _track(folder, m, end, panel, days, now):
                              gaps=dict(Counter(today['gaps'].get(s, 'not_tracked')
                                                for s in missing - today['prices'].keys())))
     if prior is None:
-        _first_write(target, today)
+        _first_write(target, {k:v for k,v in today.items() if k!='factor_vintage'})
         return
     # The updater holds update.lock. Only today's outcomes sidecar may change,
     # and the previous file remains readable if serialization or replacement fails.
     tmp = target.with_suffix(f'.{os.getpid()}.tmp')
     try:
         with gzip.open(tmp, 'wt', encoding='utf8') as stream:
-            json.dump(today, stream, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
+            json.dump({k:v for k,v in today.items() if k!='factor_vintage'}, stream, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
         tmp.replace(target)
     finally:
         tmp.unlink(missing_ok=True)
@@ -580,11 +585,16 @@ def _evaluate(panel, days, m, horizon, costs):
             continue
         daily = [panel.get(d) for d in days[start:finish+1]]
         groups = record['groups']
-        entries, exits = daily[0] or {}, daily[-1] or {}
-        a, b = entries.get('prices', {}), exits.get('prices', {})
         controls = record.get('controls', {}) if record.get('control_method')==CONTROL_METHOD else {}
         relevant = {s for members in groups.values() for s in members}
         relevant.update(s for pairs in controls.values() for s in pairs.values())
+        if record.get('price_basis')=='qfq':
+            from modules.monitor.adjusted_ranking import adjust_window
+            if daily[-1] and 'factor_vintage' not in daily[-1]:
+                daily[-1]=dict(daily[-1],factor_vintage={})
+            daily=adjust_window(daily,days[start:finish+1],relevant)
+        entries, exits = daily[0] or {}, daily[-1] or {}
+        a, b = entries.get('prices', {}), exits.get('prices', {})
         priced = {s for s in relevant if _positive(a.get(s)) and _positive(b.get(s))}
         suspect = _suspect_paths(priced,daily)
         priced -= suspect
