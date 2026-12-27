@@ -292,7 +292,7 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
         base_status, missing_base_sessions = baseline_quality(
             market_sessions[market], baseline_session, target_session)
         listing_status = str(meta.get('listing_status') or '').upper()
-        verified_product = verified_hk_product(symbol)
+        verified_product = verified_hk_product(symbol) if market=='HK' else None
         if verified_product and verified_product['counter_status'].startswith('terminated_'):
             eligibility = 'suspended'
             exclusion_reason = ('HKEX terminated this trading counter on 2026-09-18; '
@@ -307,7 +307,9 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                                 f'session(s) before target {target_session}')
         else:
             eligibility, exclusion_reason = 'eligible', None
-        asset_type, asset_source = classify_stock_asset(symbol, latest['name'], catalog_type(market,symbol,catalog_types))
+        asset_type, asset_source = classify_stock_asset(symbol, latest['name'], catalog_type(market,symbol,catalog_types),market)
+        if asset_type=='PREFERRED' and eligibility=='eligible':
+            eligibility,exclusion_reason='non_stock_instrument','preferred excluded from ordinary-stock ranking'
         if verified_product and verified_product.get('product_type') in ('INVERSE_ETF','LEVERAGED_LONG_ETF'):
             eligibility, exclusion_reason = 'non_stock_instrument', 'leveraged or inverse ETF excluded from ordinary-stock ranking'
         if market == 'CF':
@@ -364,8 +366,8 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                'quality': 'partial', 'stale': (asset_session != us_last_completed(now) if market=='US' else (now.date() - asset_session).days > 5) or eligibility != 'eligible',
                'missing_reason': 'unadjusted/adjustment status unverified' }
         if eligibility == 'eligible':
-            if market == 'HK':
-                row['rank_group'] = 'funds' if asset_type in ('ETF','LEVERAGED_ETF') else 'equities'
+            if market in ('CN','HK','US'):
+                row['rank_group'] = 'funds' if asset_type in ('ETF','LEVERAGED_ETF','CLOSED_END_FUND') else 'equities'
             groups[(market, row.get('rank_group'))].append(row)
         else:
             excluded[market].append(excluded_summary(row))

@@ -1557,6 +1557,8 @@ class TrendCalculator:
                 
         items = list(grouped.values())
         items = TrendCalculator._augment_with_secondary_candidates(items, days)
+        from modules.listed_instruments import resolve as listed_product
+        items = [r for r in items if not listed_product(r.get('market'),r.get('symbol'),r.get('name'))]
         if only_market:
             items = [item for item in items if item.get("market")==only_market]
         # 候选池限额：避免极端数据膨胀导致内存峰值

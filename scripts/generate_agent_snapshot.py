@@ -115,18 +115,25 @@ def macro_freshness(item_id, observed, checked, now, category='macro'):
     return 'unknown', False, 'no confirmed publication policy', None
 
 
-def classify_stock_asset(symbol, name, catalog_type=None):
+def classify_stock_asset(symbol, name, catalog_type=None, market=None):
     """Keep a visible ETF/leveraged-ETF distinction even if meta.asset says STOCK."""
-    verified = verified_hk_product(symbol)
+    from modules.listed_instruments import resolve
+    raw=str(symbol or '').strip().upper()
+    if market is None:
+        market='HK' if re.fullmatch(r'(?:(?:116|HK)\.)?[0-9]{1,5}',raw) else 'CN' if raw.isdigit() else 'US'
+    verified = verified_hk_product(symbol) if market=='HK' else None
     if verified:
         return verified["asset_type"], verified["classification_source"]
-    ticker = str(symbol or "").split(".")[-1].upper()
+    match=resolve(market,symbol,name)
+    if match:
+        return match['asset_type'],match['source']
+    ticker = canonical_symbol(market,raw) if market=='US' else raw
     label = str(name or "")
     lower = label.lower()
     leverage = (ticker in LEVERAGED_TICKERS or bool(re.search(r"(?<!\d)[23](?:\.0)?\s*[xX倍]", label))
                 or any(word in label for word in ("两倍", "三倍", "反向", "做空ETF"))
                 or any(word in lower for word in ("leveraged", "inverse", "ultra bull", "ultra bear")))
-    etf = ("etf" in lower or "交易型开放式" in label or ticker in LEVERAGED_TICKERS
+    etf = (re.search(r"(?<![a-z])etf(?![a-z])",lower) or "交易型开放式" in label or ticker in LEVERAGED_TICKERS
            or str(catalog_type or "").upper() in {"ETF", "LEVERAGED_ETF"})
     if etf and leverage:
         return "LEVERAGED_ETF", "name_or_ticker_heuristic"
@@ -361,10 +368,11 @@ def stock_snapshot(root, now):
                 board_item = board_by_symbol.get(symbol)
                 if board_item and number(board_item.get("change_pct")) is not None:
                     returns["1d"] = number(board_item["change_pct"])
-                asset_type, type_source = classify_stock_asset(symbol, bar["name"], catalog.get(symbol))
+                asset_type, type_source = classify_stock_asset(symbol, bar["name"], catalog.get(symbol), market)
+                if asset_type in ("ETF","LEVERAGED_ETF","PREFERRED","CLOSED_END_FUND"):
+                    continue
                 item = dict(market=market, symbol=symbol, name=str(bar["name"] or ""),
                             asset_type=asset_type, asset_type_source=type_source,
-                            **({"product_metadata": verified_hk_product(symbol)} if verified_hk_product(symbol) else {}),
                             session_date=session, data_asof=utc_naive_iso(bar["updated_at"]),
                             price=price, price_type="close_or_archived_latest", currency=CURRENCY[market],
                             price_adjustment="unknown_from_existing_archive",
@@ -564,13 +572,13 @@ def stock_anomaly_snapshot(root, now):
                     continue
                 bar = by_symbol.get(symbol)
                 resolved_type = catalog_type(market, symbol, catalog)
-                asset_type, type_source = classify_stock_asset(symbol, row.get('name'), resolved_type)
+                asset_type, type_source = classify_stock_asset(symbol, row.get('name'), resolved_type, market)
                 if resolved_type and resolved_type != catalog.get(symbol):
                     type_source += ':verified_us_symbol_alias'
-                if asset_type in ('ETF', 'LEVERAGED_ETF'):
+                if asset_type in ('ETF', 'LEVERAGED_ETF','PREFERRED','CLOSED_END_FUND'):
                     excluded['non_stock_instrument'] = excluded.get('non_stock_instrument', 0) + 1
                     continue
-                verified_product = verified_hk_product(symbol)
+                verified_product = verified_hk_product(symbol) if market=='HK' else None
                 canonical = canonical_symbol(market, symbol)
                 leverage = {'SOXL': 3, 'SOXS': -3, 'TQQQ': 3, 'SQQQ': -3,
                             'SPXL': 3, 'SPXS': -3}.get(canonical.upper())

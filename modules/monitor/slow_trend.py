@@ -85,18 +85,21 @@ def universe(root, m, end):
 
 
 def equity(s, name, m):
+    from modules.listed_instruments import resolve
+    if resolve(m,s,name):
+        return False
     from modules.monitor.global_etf_universe import ASSET_META
     if m == 'HK' and s.isdigit():
         s = s.zfill(5)
     if (s if m=='US' else m+'.'+s) in ASSET_META or (m=='HK' and s in {'03067','03010','03188'}):
         return False
-    if m == 'HK' and (not re.fullmatch(r'\d{5}',s) or 7000 <= int(s) < 8000 or s == '09747'):
+    if m == 'HK' and (not re.fullmatch(r'\d{5}',s) or 7800 <= int(s) < 8000 or s == '09747'):
         return False
     if m == 'CN' and not re.fullmatch(r'[03689]\d{5}',s):
         return False
     if m == 'US' and (not re.fullmatch(r'[A-Z]{1,5}(?:\.[AB])?',s) or s in {'SPY','QQQ','DIA','IWM','VOO','GLD','SLV','SMH','SOXX','TQQQ','SQQQ','SOXL','SOXS','VTI','ARKK','UVXY','VXX','IBIT','TLT','VIX','XLK','XLF','XLE','IVV'}):
         return False
-    return not re.search(r'ETF|ETN|基金|牛熊|两倍|反向|PROSHARES|DIREXION|[23]X\b|^\*?ST\b', name, re.I)
+    return not re.search(r'(?<![a-zA-Z])ET[FN](?![a-zA-Z])|基金|牛熊|两倍|反向|PROSHARES|DIREXION|[23]X\b|^\*?ST\b', name, re.I)
 
 
 def history(m, s):

@@ -1812,7 +1812,7 @@ def get_heatmap_trend_push(
     except Exception:
         raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
 
-    cache_key = f"api_heatmap_trend_push_v11_{market_filter}_{target_date}_{days}"
+    cache_key = f"api_heatmap_trend_push_v12_{market_filter}_{target_date}_{days}"
     cached = get_cache(cache_key) if not force_refresh else None
     if isinstance(cached, dict):
         return cached
@@ -2086,6 +2086,7 @@ def get_heatmap_trend_push(
             if sym and price > 0 and r.date not in series_map.setdefault(sym, {}):
                 series_map[sym][r.date] = (price, amount, str(r.name or ""), _safe_float(r.turnover_rate))
 
+        from modules.listed_instruments import resolve as listed_product
         processed = []
         for sym, rec in by_symbol.items():
             if days == 1:
@@ -2117,6 +2118,8 @@ def get_heatmap_trend_push(
                         rec["name"] = latest_vals[2]
                     if latest_vals[3] > 0:
                         rec["turnover_rate"] = latest_vals[3]
+            if listed_product(market_filter,sym,rec.get('name')):
+                continue
             reasons = reason_records.get(sym, []) or []
             aggregated_reason, signal_strength = TrendCalculator._aggregate_reasons_with_decay(reasons, today=target_date)
             item = dict(rec)
