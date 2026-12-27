@@ -2,6 +2,7 @@
 Description=Warm HK stock adjustment factors before ranking and collect new names
 
 [Timer]
+OnCalendar=Mon..Fri *-*-* 09:46:00 Asia/Shanghai
 OnCalendar=Mon..Fri *-*-* 10:20:00 Asia/Shanghai
 OnCalendar=Mon..Fri *-*-* 17:02:00 Asia/Shanghai
 OnCalendar=Mon..Fri *-*-* 18:36:00 Asia/Shanghai

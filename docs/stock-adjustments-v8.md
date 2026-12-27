@@ -23,7 +23,7 @@ A 股使用 BaoStock、腾讯和新浪。港股使用港交所日报，美股先
 
 ## 运行与复核
 
-三地的 `trade-adjustments@CN.timer`、`trade-adjustments@HK.timer` 和 `trade-adjustments@US.timer` 分别启动同名服务，时间均为北京时区。具体时点见 deploy 下同名文件。任务只补当期缺失记录，受锁、超时和限流保护，覆盖不足 90% 返回失败。慢趋势任务还会对新成员补采。手工只读检查可执行 `python3 scripts/refresh_adjustment_sources.py --market HK --budget 0 --limit 0`，替换市场代码即可。
+三地的 `trade-adjustments@CN.timer`、`trade-adjustments@HK.timer` 和 `trade-adjustments@US.timer` 分别启动同名服务，首次采集安排在当地开盘后，A 股 09:31、港股 09:46、美股纽约时间 09:31。美股首轮跟随纽约夏令时，其他轮次均按北京时间运行。具体时点见 deploy 下同名文件。任务只补当期缺失记录，受锁、超时和限流保护，覆盖不足 90% 返回失败。慢趋势任务还会对新成员补采。手工只读检查可执行 `python3 scripts/refresh_adjustment_sources.py --market HK --budget 0 --limit 0`，替换市场代码即可。
 
 `data/market_evidence/` 下的 factors、follow、long_fallback 为运行时证据，不提交到仓库。慢趋势用独立的 `slow-8` 冻结记录，旧版本不改写。首次切换没有同版本前期，信号状态为未知。后续验证使用退出日可得的因子统一处理观察路径。
 
