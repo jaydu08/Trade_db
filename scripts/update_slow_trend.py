@@ -21,6 +21,14 @@ def _fetch_institutional(market,batch):
     return get_institutional_change_map(market,batch)
 
 
+def _details(board, history):
+    try:
+        from modules.monitor.risk_details import publish
+        publish(ROOT, board, history)
+    except Exception:
+        traceback.print_exc()
+
+
 def _publish(folder,m,end,book):
     """Only the verified first writer may publish. Retry replays it without ranking."""
     path=folder/f'{m}.json'
@@ -149,7 +157,8 @@ def update(folder,m,*,online=False):
             traceback.print_exc()
     book=forward_book.frozen_session(folder,m,end)
     if book is not None:
-        _,history=_publish(folder,m,end,book)
+        board,history=_publish(folder,m,end,book)
+        _details(board,history)
         forward_book.refresh_metrics(folder,m,end)
         if m in ('US','HK'):
             from modules.ingestion.sector_overlay import due
@@ -232,6 +241,7 @@ def update(folder,m,*,online=False):
     if book is None:
         raise ValueError('freeze did not create a session')
     board,data=_publish(folder,m,end,book)
+    _details(board,data)
     forward_book.refresh_metrics(folder,m,end)
     print(m,'published',board['counts'],flush=True)
     if proofs is not None:

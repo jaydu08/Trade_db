@@ -241,6 +241,11 @@ def gather(root,m,end,previous=None):
     same_day=sum((q.get('timestamp') or '')[:10]==str(end) and (q.get('price') or 0)>0 for q in quotes.values())
     if same_day<max(30,len(pool)*.65):
         raise ValueError('too few same-session quotes')
+    try:
+        from modules.monitor.close_caps import save
+        save(root,m,end,quotes)
+    except (OSError, TypeError, ValueError):
+        logging.getLogger(__name__).warning('Supplemental close caps unavailable %s',m)
     eligible = []
     for s,q in quotes.items():
         if ((q.get('timestamp') or '')[:10] == str(end) and (q.get('market_cap') or 0) >= TIERS[m][-1]*1e8
@@ -571,6 +576,8 @@ def read_board(root, market, now):
                 raise ValueError('session mismatch')
             markets[m]=board['items']
             signals[m]=board.get('signals',[])
+            from modules.monitor.risk_details import apply
+            apply(root,m,end,board.get('generated_at'),signals[m],now)
             jump[m]=board.get('jump',[])
             swing[m]=board.get('swing',[])
             from modules.ingestion.sector_overlay import read, add_labels

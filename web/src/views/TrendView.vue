@@ -846,7 +846,8 @@ function handleSortChange(payload: any) {
       </el-table-column>
       <el-table-column v-if="staged" label="同行超额" prop="peer_excess_5s_pp" width="93" sortable="custom">
         <template #default="{row}">
-          <b :class="pctClass(row.peer_excess_5s_pp)">{{ pp(row.peer_excess_5s_pp) }}</b>
+          <small v-if="row.peer_excess_5s_pp==null" class="muted" title="需要已核验行业和至少 5 只同窗可比同行">{{ row.sector ? '同行不足' : '行业待核' }}</small>
+          <b v-else :class="pctClass(row.peer_excess_5s_pp)">{{ pp(row.peer_excess_5s_pp) }}</b>
           <small v-if="row.peer_wins_4w!=null" class="muted">跑赢 {{row.peer_wins_4w}}/4 段</small>
         </template>
       </el-table-column>
@@ -857,12 +858,12 @@ function handleSortChange(payload: any) {
         <template #default="{row}"><b :class="pctClass(row.return_5s)">{{ signed(row.return_5s) }}</b></template>
       </el-table-column>
       <el-table-column v-if="showingSignals" label="5日异常度" prop="residual_z" min-width="114" sortable="custom">
-        <template #default="{row}"><b :class="pctClass(row.residual_z)">{{ row.residual_z!=null ? formatSigned(row.residual_z)+'σ' : '—' }}</b></template>
+        <template #default="{row}"><b :title="row.residual_z==null ? '需要连续历史和有效同行对照' : undefined" :class="pctClass(row.residual_z)">{{ row.residual_z!=null ? formatSigned(row.residual_z)+'σ' : '—' }}</b></template>
       </el-table-column>
       <el-table-column prop="period_change" :label="changeLabel()" :width="activeMode==='slow' ? 90 : activeDays === 180 ? 110 : 96" sortable="custom">
         <template #default="{ row }">
           <span :class="pctClass(row.period_change)">
-            {{ row.period_change!=null ? formatSigned(row.period_change,1)+'%' : '—' }}
+            {{ row.period_change!=null ? formatSigned(row.period_change,1)+'%' : activeMode==='slow' ? '历史不足' : '—' }}
           </span>
         </template>
       </el-table-column>
@@ -950,8 +951,8 @@ function handleSortChange(payload: any) {
     </template>
     <el-drawer v-model="narrativeVisible" :title="`${narrativeRow?.name || narrativeRow?.symbol || '公司'} · 公司脉络`" size="min(520px, 100vw)">
       <section v-if="narrativeTrend?.stage" class="trend-detail">
-        <p v-if="narrativeTrend.coverage==='price_volume_only'">已核对连续价量，仅检查价格与成交量风险，未参与同行排名。</p>
-        <p v-if="narrativeTrend.coverage==='price_only'">只检查前复权价格风险，未使用成交量或同行比较。</p>
+        <p v-if="narrativeTrend.coverage==='price_volume_only'">离榜跟踪 · 依据连续价量识别风险，补充指标仅供对照。</p>
+        <p v-if="narrativeTrend.coverage==='price_only'">离榜跟踪 · 依据前复权价格识别风险，补充指标仅供对照。</p>
         <h3>{{ narrativeTrend.stage }} <span>{{ changeLabelFor(narrativeTrend) }}</span></h3>
         <p v-if="narrativeTrend.risk_flags.length" class="risk">风险提示　{{ narrativeTrend.risk_flags.join(' · ') }}</p>
         <p v-for="reason in narrativeTrend.reasons" :key="reason">{{ reason }}</p>

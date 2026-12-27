@@ -224,6 +224,8 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
     elif m in session_amounts.UNIT:
         dates={end} | {period_base(m,end,n) for n in (1,3,7,14,30)}
         session_amounts.overlay(root,m,panel,dates,cutoff,quality)
+    from modules.monitor.close_caps import overlay
+    overlay(root,m,end,panel,cap,names,cutoff)
     return panel,seed,names,cap,info,tags,quality,evidence
 
 

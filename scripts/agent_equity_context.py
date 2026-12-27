@@ -301,6 +301,8 @@ def market_context(root,snapshot,m,days,now):
         fields=('symbol','name','price','sector','return_20d','return_60d','return_5s',
                 'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z','coverage')
         signals.append(dict({k:hit.get(k) for k in fields},tags=[t for t in hit['tags'] if t in TAGS],**stage_fields(hit)))
+    from modules.monitor.risk_details import apply
+    apply(root,m,end,book['generated_at'],signals,now)
     add_labels(signals,inputs[4])
     history=book['data'].get('tracking',{})
     previous={}
