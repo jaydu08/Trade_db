@@ -28,6 +28,8 @@ def collect(root, now, getter=None):
         from modules.ingestion.tencent_quote import fetch_quotes
         getter = fetch_quotes
     quotes = getter(sorted({canonical_symbol('US',s) for s in names}), 'US')
+    from modules.ingestion.us_turnover import live_bars
+    verified_amounts={row[1]:row[4] for row in live_bars(expected,quotes,now)}
     items, excluded = [], {}
     for symbol in sorted(names):
         quote = verified_us_quote(quotes.get(symbol) or quotes.get(canonical_symbol('US',symbol)), now, expected)
@@ -41,7 +43,7 @@ def collect(root, now, getter=None):
             continue
         items.append(dict(symbol=symbol,name=names[symbol] or quote['name'],price=quote['price'],
                           prev_close=quote['prev_close'],change_pct=quote['pct_chg'],
-                          amount=quote.get('amount'),volume=quote.get('volume'),
+                          amount=verified_amounts.get(canonical_symbol('US',symbol)),volume=quote.get('volume'),
                           open=quote.get('open'),high=quote.get('high'),low=quote.get('day_low'),
                           provider=quote['provider'],observed_at=quote['observed_at'],
                           collected_at=now.isoformat(), session_date=str(expected)))

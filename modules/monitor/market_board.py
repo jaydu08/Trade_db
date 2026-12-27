@@ -206,7 +206,11 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
     from modules.ingestion import sector_overlay, session_amounts
     for symbol,classification in sector_overlay.read(root,m,end,cutoff).items():
         info.setdefault(symbol,classification)
-    if m in session_amounts.UNIT:
+    if m=='US':
+        from modules.ingestion import us_turnover
+        dates={end} | {period_base(m,end,n) for n in (1,3,7,14,30)}
+        us_turnover.overlay(root,panel,dates,cutoff,quality)
+    elif m in session_amounts.UNIT:
         dates={end} | {period_base(m,end,n) for n in (1,3,7,14,30)}
         session_amounts.overlay(root,m,panel,dates,cutoff,quality)
     return panel,seed,names,cap,info,tags,quality,evidence

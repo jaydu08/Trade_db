@@ -126,6 +126,13 @@ def supplement_amounts(root,m,end):
 def update(folder,m):
     path=folder/f'{m}.json'
     end=endpoint(m,datetime.now(BJT))
+    if m=='US':
+        # Import archived evidence even on a no-change close. Never rescore a freeze.
+        from modules.ingestion.us_turnover import sync_archives
+        try:
+            sync_archives(ROOT,end)
+        except Exception:
+            traceback.print_exc()
     book=forward_book.frozen_session(folder,m,end)
     if book is not None:
         _,history=_publish(folder,m,end,book)
@@ -151,7 +158,7 @@ def update(folder,m):
         raise ValueError('migration requires aligned local history')
     else:
         data=gather(ROOT,m,end,previous)
-    data['methods_revision']=REVISION
+    data['methods_revision']=REVISION if m!='US' else REVISION+'-usd-v1'
     attach_turnover(ROOT,data,end)
     from modules.ingestion.listed_sectors import enrich, freeze_classifications
     if proofs is None:
@@ -235,6 +242,12 @@ if __name__=='__main__':
                 supplement_amounts(ROOT,market,endpoint(market,datetime.now(BJT)))
             except Exception:
                 traceback.print_exc()
+        try:
+            from modules.ingestion.us_turnover import supplement as supplement_us_cash
+            history=json.loads((folder/'US.history.json').read_text())
+            print('US turnover',supplement_us_cash(ROOT,history,endpoint('US',datetime.now(BJT))),flush=True)
+        except Exception:
+            traceback.print_exc()
         try:
             from modules.ingestion.us_window import refresh
             print('US historical closes',refresh(ROOT,endpoint('US',datetime.now(BJT))),flush=True)

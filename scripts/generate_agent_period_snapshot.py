@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections import defaultdict
 from contextlib import closing
@@ -16,6 +17,7 @@ from modules.market_sessions import us_last_completed, us_is_session, CALENDAR_S
 
 from generate_agent_snapshot import (NEW_YORK, SHANGHAI, classify_stock_asset, verified_hk_product,
                                      amount_symbol, session_turnover, verified_turnover, attach_industries,
+                                     us_amount_evidence, us_archive_amount,
                                      epoch_iso, immutably_create, number, read_json,
                                      readonly_db, utc_naive_iso, macro_freshness)
 
@@ -120,21 +122,34 @@ def _rank(rows, limit):
 def _amount_window(market, symbol, points, baseline, days, records, now):
     """Keep the original bar if usable. Compare halves within a single dated source."""
     end, last = points[-1]
-    latest, status, reason = amount_measure(last['amount'], last['source'])
+    latest, status, reason = (us_archive_amount(last,end,now) if market=='US' else
+                              amount_measure(last['amount'], last['source']))
     source, checked = last['source'], utc_naive_iso(last['updated_at'])
     code = amount_symbol(market, symbol)
     series = defaultdict(list)
+    conflict = False
     for day, bar in points:
-        if market in ('CN', 'HK') and day < baseline:
+        if market in ('CN', 'HK', 'US') and day < baseline:
             continue
         value = number(bar['amount'])
+        if market=='US':
+            value, quality, _ = us_archive_amount(bar, day, now)
+            if quality!='observed':
+                value = None
         if value is not None and value > 0 and bar['source'] == last['source']:
             series[('archive', last['source'])].append((day, value))
-        if market not in ('CN', 'HK'):
+        if market not in ('CN', 'HK', 'US'):
             continue
-        evidence = verified_turnover(records, code, day, number(bar['close']), now)
+        match = us_amount_evidence if market=='US' else verified_turnover
+        evidence = match(records, code, day, number(bar['close']), now)
         if evidence:
             amount, provider, stamp = evidence
+            # Preserve an existing US amount. A different endpoint would make
+            # an alternate series inconsistent with the displayed cash figure.
+            if market=='US' and day==end and latest is not None and not math.isclose(
+                    latest,amount,rel_tol=1e-8,abs_tol=.01):
+                conflict = True
+                continue
             series[('supplement', provider)].append((day, amount))
             if day == end and latest is None:
                 latest, status, reason, source, checked = amount, 'observed', None, provider, stamp
@@ -162,8 +177,9 @@ def _amount_window(market, symbol, points, baseline, days, records, now):
     result = dict(amount_latest=latest, amount_status=status, amount_missing_reason=reason,
                   amount_source=source, amount_change_pct=change, amount_change_basis=basis,
                   amount_change_missing_reason=None if change is not None else
+                  'conflicting US endpoint amount; archived figure retained' if conflict else
                   'latest amount unverified or insufficient comparable historical amount bars')
-    if market in ('CN', 'HK'):
+    if market in ('CN', 'HK', 'US'):
         result.update(amount_source=source if latest is not None else None,
                       amount_source_checked_at=checked if latest is not None else None)
     return result
@@ -232,7 +248,7 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
             day += timedelta(days=1)
     reference = {market: max(sessions) for market, sessions in market_sessions.items() if sessions}
     turnover = {}
-    for m in ('CN', 'HK'):
+    for m in ('CN', 'HK', 'US'):
         if market_sessions.get(m):
             lo = reference[m] - timedelta(days=days + max(4, min(14, round(days * .1) + 3)))
             turnover[m] = session_turnover(root, m, [d for d in market_sessions[m] if d >= lo],
@@ -336,7 +352,8 @@ def stock_period(root, days, now, scores, allow_late_verified_backfill=False):
                'amount_currency': {'CN': 'CNY', 'HK': 'HKD', 'US': 'USD', 'CF': None}.get(market),
                'amount_unit': 'quote_currency' if market != 'CF' else None,
                'amount_observed_at': asset_session.isoformat() if turnover_fields['amount_latest'] is not None else None,
-               'amount_timestamp_basis': ('exchange_session_date; source_checked_at is ingestion time' if market in ('CN','HK')
+               'amount_timestamp_basis': ('NY session date; amount_source_checked_at is observation check time' if market=='US'
+                                          else 'exchange_session_date; source_checked_at is ingestion time' if market in ('CN','HK')
                                           else 'archive_session_date_only; DB updated_at is ingestion time'),
                'relative_strength_pct': None,
                'relative_strength_basis': 'same-market candidate median',

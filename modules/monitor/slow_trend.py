@@ -196,6 +196,17 @@ def gather(root,m,end,previous=None):
     symbols, sectors = universe(root,m,end)
     pool = [s for s in symbols if equity(s,symbols[s],m)]
     quotes = fetch_quotes(pool,m)
+    if m=='US':
+        # Persist only already-received USD close observations. Delay in either
+        # the Agent schedule or the historical service must not lose this day.
+        from modules.ingestion.us_turnover import live_bars, save_bars
+        observations=live_bars(end,quotes,datetime.now(BJT))
+        quotes={row[1]:quotes[row[1]] for row in observations}
+        try:
+            save_bars(root,observations)
+        except (OSError,sqlite3.Error,ValueError):
+            import logging
+            logging.getLogger(__name__).exception('US turnover cache write unavailable')
     same_day=sum((q.get('timestamp') or '')[:10]==str(end) and (q.get('price') or 0)>0 for q in quotes.values())
     if same_day<max(30,len(pool)*.65):
         raise ValueError('too few same-session quotes')
@@ -266,6 +277,10 @@ def attach_turnover(root,data,end):
     """Freeze same-close monetary values, never volume times price, for the last 40 sessions."""
     from modules.ingestion.session_amounts import lookup, same_close, valid
     m=data['market']
+    if m=='US':
+        from modules.ingestion.us_turnover import attach
+        attach(root,data,end)
+        return
     if m not in ('CN','HK'):
         return
     days=sessions(m,end,40)

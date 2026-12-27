@@ -109,6 +109,15 @@ def parse_quotes(text: str, code_to_symbol: dict[str, str], market: str) -> dict
             'amount_basis': 'provider_reported',
             'market_cap': cap * 100000000 if cap and cap > 0 else None,
         }
+        if market=='US':
+            # Distinguish the provider's actual units from our adapter's
+            # market defaults. Unconfirmed cash never invalidates the price.
+            raw_symbol=fields[2].strip().upper()
+            stock=code[2:].upper()
+            result[symbol]['us_cash_identity_verified']=(
+                raw_symbol in (stock,stock+'.OQ',stock+'.N',stock+'.AM')
+                and fields[35].strip().upper()=='USD'
+                and _number(fields[36])==volume and volume is not None)
         if market=='HK' and (code in {'hkHSI','hkHSCEI','hkHSTECH'} or (len(fields)>61 and fields[61]=='ZS')):
             result[symbol].update(volume=None,amount=None,amount_basis='unverified_HK_index_fields',
                 volume_unit=None,amount_unit=None,volume_quality='unverified',amount_quality='unverified',

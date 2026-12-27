@@ -1,5 +1,5 @@
 """Public point-in-time equity context. Reads only dated market data, no network."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime
 import hashlib
 import json
@@ -96,6 +96,13 @@ def public_slow(book):
             positive_weeks=r['positive_weeks'],legacy_rank=item.get('legacy_rank'),
             institution_scored=bool(proof),
             institution_asof=str(date.fromisoformat(proof['asof'])) if proof else None))
+    if book['data']['market']=='US':
+        # Only describe inputs actually used in this version's first publication.
+        source_rows={r['symbol']:r for r in book['data']['rows']}
+        for group in groups.values():
+            for r in group:
+                sources=source_rows[r['symbol']].get('cash_provider') or []
+                r['observed_usd_sessions_by_source']=dict(Counter(s for s in sources[-40:] if s))
     return dict(version=VERSION,methods_revision=book['data'].get('methods_revision'),session_date=book['data']['session_date'],
                 generated_at=book['generated_at'],eligible=totals,**groups)
 
@@ -324,6 +331,7 @@ def build(root,snapshot,days,*,preview=False):
                     peer_includes_self=True,sector_excess_pp='stock return minus full sector median in percentage points',
                     sector_percentile='within-sector midrank 0..100, including flat and negative returns',
                     slow_trend='Latest frozen UI groups, max 10 each. 20/60 calendar days regardless of report period. MA and drawdown use trading sessions. reported_20=20 session median cash amount. reported_40=ratio of two complete 20-session medians. price_volume_proxy=close times share volume throughout that comparison.',
+                    us_turnover='USD vendor notional, not audited consolidated turnover. Tencent regular closes first, Sina only on missing historical sessions with independently checked volume and prices. Slow 40-session observations may combine vendors. Never infer cash flow from traded value.',
                     rotation='Adjacent windows, same members frozen at cutoff. Require >=5 peers, >=60% overlap. Partial coverage is not full-market breadth.',
                     relative_patterns='Up and peer P80+ against falling or resonating sector. Down and P20- in resonating sector. Defensive if loss no more than half a falling pool median. Up to five per pattern.',
                     forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=legacy steady. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified. Matched spread uses only complete same-sector control pairs fixed at signal time (cap within 2x, same-day cash within 3x), gross percentage points. Non-overlapping windows scheduled before observing exits.',

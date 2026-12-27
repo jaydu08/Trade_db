@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from agent_market_calendar import (SOURCES as MARKET_CALENDAR_SOURCES, closed_reason, last_session,
                                    archived_session, market_phase)
-from modules.market_sessions import us_last_completed
+from modules.market_sessions import us_last_completed, us_is_session, us_close_at
 from agent_research_focus import build_focus
 from agent_market_extensions import build_extensions
 from agent_security_identity import canonical_symbol, deduplicate, catalog_type
@@ -394,8 +394,15 @@ def stock_snapshot(root, now):
             positives.sort(key=lambda pair: (pair[1], pair[0]["returns_pct"]["1d"] or 0,
                                              pair[0]["returns_pct"]["3d"] or 0), reverse=True)
             negatives.sort(key=lambda pair: primary_return(pair[0]))
-            up.extend(i for i, _ in positives[:10])
-            down.extend(i for i, _ in negatives[:10])
+            selected_up = [i for i, _ in positives[:10]]
+            selected_down = [i for i, _ in negatives[:10]]
+            if market == 'US':
+                for row in selected_up + selected_down:
+                    # Backfill dates are NY sessions. EOD archive keys are the following day.
+                    row['session_date'] = archived_session('US', source_date, latest[row['symbol']]['source']).isoformat()
+                _us_daily_amounts(root, selected_up + selected_down, latest, now)
+            up.extend(selected_up)
+            down.extend(selected_down)
             if not negatives:
                 limitations.append(f"{market}: 当前趋势候选池无可验证负向区间收益，stocks_down 为空；并非全市场无下跌股票")
             if not board_items:
@@ -448,12 +455,23 @@ def attach_industries(root,rows,now):
 
 def amount_symbol(market, symbol):
     code = str(symbol).strip()
+    if market == 'US':
+        return canonical_symbol('US', code)
     return code.zfill(5) if market == 'HK' and code.isascii() and code.isdigit() else code
 
 
 def session_turnover(root, market, days, symbols, now):
     """One read per market. Never trigger remote collection during export."""
-    if not days or not symbols or not (root / 'data/market_evidence/turnover.db').is_file():
+    if not days or not symbols:
+        return {}
+    if market == 'US':
+        from modules.ingestion.us_turnover import lookup
+        try:
+            sessions={date.fromisoformat(str(d)) for d in days}
+            return lookup(root, sessions, {amount_symbol('US',s) for s in symbols}, cutoff=now)
+        except (OSError, ValueError, sqlite3.Error):
+            return {}
+    if not (root / 'data/market_evidence/turnover.db').is_file():
         return {}
     from modules.ingestion.session_amounts import lookup
     return lookup(root, market, days, {amount_symbol(market, s) for s in symbols}, cutoff=now)
@@ -474,6 +492,91 @@ def verified_turnover(records, symbol, session, price, now):
     if stamp.tzinfo is None or stamp > now:
         return None
     return amount, source, checked
+
+
+def us_amount_evidence(records, code, session, price, now):
+    hit = verified_turnover(records, code, session, price, now)
+    if hit and hit[1]:
+        day = date.fromisoformat(str(session))
+        if us_is_session(day) and datetime.fromisoformat(hit[2].replace('Z','+00:00')) >= us_close_at(day):
+            return hit
+    return None
+
+
+def _archive_checked_at(value):
+    try:
+        stamp = datetime.fromisoformat(str(value).replace('Z','+00:00'))
+        return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def us_archive_amount(bar, session, now):
+    """Keep positive historical values without certifying a legacy price-times-volume estimate."""
+    amount = number(bar['amount'])
+    if not amount or amount < 0:
+        return None, 'missing', 'no positive archive amount'
+    stamp = _archive_checked_at(bar['updated_at'])
+    if not stamp:
+        return None, 'missing', 'archive amount timestamp unavailable'
+    if stamp > now:
+        return None, 'missing', 'archive amount checked after cutoff'
+    day = date.fromisoformat(str(session))
+    checked_close = (bar['source']=='agent_us_verified_close' and us_is_session(day)
+                     and stamp >= us_close_at(day))
+    status = 'observed' if checked_close else 'archive_unverified'
+    return amount, status, None
+
+
+def _us_price_timing_ok(row, bar, now):
+    """A single EOD archive key can contain more than one NY session."""
+    for checked in (bar['updated_at'], row.get('source_checked_at')):
+        if checked:
+            stamp = _archive_checked_at(checked)
+            if not stamp or stamp > now:
+                return False
+    if row.get('observed_at'):
+        try:
+            quote = datetime.fromisoformat(str(row['observed_at']).replace('Z','+00:00'))
+        except ValueError:
+            return False
+        if (quote.tzinfo is None or quote > now or
+                quote.astimezone(NEW_YORK).date().isoformat() != row['session_date']):
+            return False
+    return True
+
+
+def _us_daily_amounts(root, rows, bars, now):
+    """Attach turnover after selection. Never use the TG quote, archive date or a different share class."""
+    pending = []
+    for row in rows:
+        bar = bars[row['symbol']]
+        amount, quality, reason = us_archive_amount(bar, row['session_date'], now)
+        row.update(amount=amount, amount_unit='USD', amount_quality=quality, amount_missing_reason=reason,
+                   amount_source='TrendDailyBar:'+str(bar['source']) if amount is not None else None,
+                   amount_observed_at=row['session_date'] if amount is not None else None,
+                   amount_source_checked_at=utc_naive_iso(bar['updated_at']) if amount is not None else None,
+                   amount_basis=('archive value; cash basis unverified' if quality=='archive_unverified'
+                                 else 'archived NY regular close' if amount is not None else None))
+        if amount is None:
+            if row.get('alias_conflict'):
+                row['amount_missing_reason'] += '; conflicting alias observations'
+            elif not _us_price_timing_ok(row,bar,now):
+                row['amount_missing_reason'] += '; price session or cutoff conflict'
+            else:
+                pending.append(row)
+    records = session_turnover(root,'US',{r['session_date'] for r in pending},{r['symbol'] for r in pending},now)
+    for row in pending:
+        day = row['session_date']
+        code = amount_symbol('US', row['symbol'])
+        evidence = us_amount_evidence(records,code,day,row['price'],now)
+        if evidence:
+            amount, source, checked = evidence
+            row.update(amount=amount, amount_quality='observed', amount_missing_reason=None,
+                       amount_source=source, amount_source_checked_at=checked, amount_observed_at=day,
+                       amount_basis='same NY session, ticker and close')
+        else:
+            row['amount_missing_reason'] += '; no matching US turnover through cutoff'
 
 
 def stock_anomaly_snapshot(root, now):
@@ -649,9 +752,14 @@ def stock_anomaly_snapshot(root, now):
                 item['relative_strength_pct'] = round(item['change_pct'] - median, 3) if median is not None else None
             positive = sorted((i for i in items if i['change_pct'] > 0), key=lambda i: (-i['change_pct'], i['canonical_symbol']))
             negative = sorted((i for i in items if i['change_pct'] < 0), key=lambda i: (i['change_pct'], i['canonical_symbol']))
+            strong = sorted(items, key=lambda i: i['relative_strength_pct'], reverse=True)[:3]
+            weak = sorted(items, key=lambda i: i['relative_strength_pct'])[:3]
+            if market == 'US':
+                selected = {r['symbol']:r for r in positive[:10]+negative[:10]+strong+weak}
+                _us_daily_amounts(root, selected.values(), by_symbol, now)
             up.extend(positive[:10]); down.extend(negative[:10])
-            relative_up.extend(sorted(items, key=lambda i: i['relative_strength_pct'], reverse=True)[:3])
-            relative_down.extend(sorted(items, key=lambda i: i['relative_strength_pct'])[:3])
+            relative_up.extend(strong)
+            relative_down.extend(weak)
             if market != 'US':
                 available = len(rows)
             eligible = len(items)
