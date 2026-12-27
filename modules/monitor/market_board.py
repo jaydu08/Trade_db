@@ -12,6 +12,7 @@ from threading import Lock
 from time import monotonic
 
 from modules.market_sessions import archive_trading_day
+from modules.monitor.equity_signals import leave_out
 from modules.monitor.slow_trend import VERSION, BJT, canonical, endpoint, equity, features, sessions, trading
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +96,15 @@ def pulse(root, m, now):
 
 def pct(sorted_values,x):
     return 50*(bisect_left(sorted_values,x)+bisect_right(sorted_values,x))/len(sorted_values)
+
+
+def peer_stats(peers,ret):
+    """Peers are sorted, including this row. Remove one observation even on a tie."""
+    n=len(peers)-1
+    if n<5:
+        return None,None
+    rank=50*(bisect_left(peers,ret)+bisect_right(peers,ret)-1)/n
+    return leave_out(peers,ret),round(rank,1)
 
 
 def clean_tags(text):
@@ -259,6 +269,7 @@ def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
             groups[row['sector']].append(row['return_pct'])
     waves=[]
     for label,group in groups.items():
+        group.sort()
         up=sum(ret>0 for ret in group)
         if len(group)>=5 and up>len(group)/2 and median(group)>max(0,med):
             waves.append(dict(name=label,up=up,count=len(group),median_pct=round(median(group),2)))
@@ -272,15 +283,15 @@ def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
             continue
         strength=pct(returns,r['return_pct'])
         liquidity=pct(amounts,r['amount']) if r['amount'] and len(amounts)>=10 else None
-        # Return leadership dominates. Turnover and repeated selection are supporting evidence.
-        score=.75*strength+10*min(1,r['days_on_list']/min(3,days))
-        score=score+.15*liquidity if liquidity is not None else score/.85
-        r.update(trend_score=round(score,2),market_percentile=round(strength,1),
+        # This is the unweighted return benchmark. Past appearances and size
+        # cannot boost today's score through the shortlist itself.
+        r.update(trend_score=round(strength,2),market_percentile=round(strength,1),
                  liquidity_percentile=round(liquidity,1) if liquidity is not None else None,
                  excess_pp=round(r['return_pct']-med,2))
         peers=groups.get(r['sector'],[])
-        if len(peers)>=5:
-            r.update(peer_count=len(peers),sector_excess_pp=round(r['return_pct']-median(peers),2))
+        peer_med,_=peer_stats(peers,r['return_pct'])
+        r.update(peer_count=len(peers)-1 if peers else None,
+                 sector_excess_pp=round(r['return_pct']-peer_med,2) if peer_med is not None else None)
         winners.append(r)
     winners.sort(key=lambda r:(-r['trend_score'],-r['return_pct'],r['symbol']))
     pending=len(rows)<10
@@ -294,8 +305,8 @@ def close_board(root,m,end,days,limit,inputs=None,*,capture=None):
               sector_leaders=[] if pending else waves[:3],sector_coverage=sum(map(len,groups.values())),
               median_pct=round(med,2) if med is not None else None,
               counts=dict(valid=len(rows),eligible=len(winners),amounts=len(amounts),**stats))
-    meta.update(window='calendar_days',price_basis='price_only_unverified_adjustment',scope='trend_candidate_pool',currency={'CN':'CNY','US':'USD','HK':'HKD'}[m])
-    return dict(version='close-1',market=m,days=days,limit=limit,markets={m:selected},
+    meta.update(peer_includes_self=False,window='calendar_days',price_basis='price_only_unverified_adjustment',scope='trend_candidate_pool',currency={'CN':'CNY','US':'USD','HK':'HKD'}[m])
+    return dict(version='close-2',market=m,days=days,limit=limit,markets={m:selected},
                 meta={m:meta},stale=pending)
 
 

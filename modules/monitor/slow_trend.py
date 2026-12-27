@@ -23,8 +23,8 @@ from scripts.agent_market_calendar import closed_reason
 
 BJT = ZoneInfo("Asia/Shanghai")
 TIERS = {"CN": (3000,800,200,100), "HK": (3000,800,200,100), "US": (2000,500,100,30)}
-VERSION = "slow-6"
-REVISION = "units-cash-1"
+VERSION = "slow-7"
+REVISION = "stages-peer-1"
 FLOORS = ((4,10),(7,15),(10,20),(12,25))
 
 
@@ -149,6 +149,10 @@ def closed_quote(quote,market,end,*,confirmed_daily=False):
         return False
     if market=='US':
         return stamp.time()>=us_close_at(end).time()
+    if market=='HK' and quote.get('hkex_close_verified'):
+        boundary=datetime.combine(end,datetime.min.time()).replace(hour=12 if end in HALF else 16)
+        if stamp.replace(tzinfo=None)==boundary-timedelta(seconds=1):
+            return True
     boundary=900 if market=='CN' else (12 if end in HALF else 16)*60+(8 if confirmed_daily else 10)
     return stamp.hour*60+stamp.minute>=boundary
 
@@ -207,6 +211,17 @@ def gather(root,m,end,previous=None):
         except (OSError,sqlite3.Error,ValueError):
             import logging
             logging.getLogger(__name__).exception('US turnover cache write unavailable')
+    if m=='HK':
+        from modules.analysis.daily_peers import hkex_evidence
+        boundary=datetime.combine(end,datetime.min.time()).replace(hour=12 if end in HALF else 16)
+        candidates={s:q['price'] for s,q in quotes.items() if q.get('provider')=='Tencent'
+                    and q.get('timestamp')==str(boundary-timedelta(seconds=1)) and q.get('price')}
+        confirmed=hkex_evidence(root,end,candidates,datetime.now(BJT)) if candidates else {}
+        for s,(price,amount,source,checked) in confirmed.items():
+            # The boundary volume is usable only with matching official turnover.
+            if abs((quotes[s].get('amount') or 0)-amount)<=1:
+                quotes[s].update(amount=amount,hkex_close_verified=True,amount_source=source,
+                                 hkex_checked_at=checked)
     same_day=sum((q.get('timestamp') or '')[:10]==str(end) and (q.get('price') or 0)>0 for q in quotes.values())
     if same_day<max(30,len(pool)*.65):
         raise ValueError('too few same-session quotes')
@@ -216,9 +231,10 @@ def gather(root,m,end,previous=None):
                 and (q.get('amount') or 0)>0 and (m!='HK' or q['price']>=5)
                 and equity(s,q.get('name') or '',m)):
             eligible.append(s)
-    # Balance the most actively traded names with recent trend seeds.
+    # The historical liquidity core leaves space for today's busiest newcomers.
     liquid = sorted(eligible,key=lambda s:(-quotes[s]['amount'],s))
-    selected = list(dict.fromkeys(liquid[:220]+[s for s in pool if s in quotes and s in eligible]+liquid))[:360]
+    from modules.monitor.trend_follow import stable_sample
+    selected = stable_sample(liquid,previous,m,end,root)
     counts = Counter(pool=len(pool),session_quotes=same_day,quotes=len(quotes),qualified=len(eligible),sampled=len(selected))
     if previous and len(selected)<.65*previous['counts']['sampled']:
         raise ValueError('qualified sample collapsed')
@@ -251,7 +267,7 @@ def gather(root,m,end,previous=None):
             if m in ('CN','HK') and not math.isclose(prices[-1],q['price'],rel_tol=1e-6,abs_tol=.00001):
                 return 'amount_close_mismatch',None
             return 'valid',dict(symbol=s,name=q.get('name') or symbols[s],sector=sectors.get(s),
-                                amount_timestamp=q['timestamp'],
+                                amount_timestamp=q['timestamp'],hkex_checked_at=q.get('hkex_checked_at'),
                                 cap=q['market_cap']/1e8,amount=q['amount'],
                                 prices=prices,volume=volume)
         except requests.HTTPError as exc:
@@ -265,6 +281,21 @@ def gather(root,m,end,previous=None):
         for reason,row in ex.map(get,selected):
             counts[reason]+=1
             if row:
+                data.append(row)
+    # If the history vendor fails, retain only incumbents with a verified new
+    # close. Never replace a stock after a performance or eligibility test.
+    if counts['source_error'] and prior:
+        chosen=set(selected)
+        reserve=[s for s in liquid if s in prior and s not in chosen]
+        for s in reserve:
+            if counts['cached_reserve']>=counts['source_error']:
+                break
+            if not extend(prior[s],quotes[s],m,end):
+                continue
+            reason,row=get(s)
+            if row is not None:
+                counts['cached_reserve']+=1
+                counts['valid']+=1
                 data.append(row)
     return dict(market=m,session_date=str(end),counts=dict(counts),rows=data,volume_schema='shares-v2')
 
@@ -291,6 +322,9 @@ def attach_turnover(root,data,end):
             q=cash.get((r['symbol'],str(day)))
             if q and same_close(p,q[0]):
                 observed.append(q[1]);source.append(q[2]);stamps.append(q[3])
+            elif day==end and m=='HK' and r.get('hkex_checked_at') and valid(r.get('amount')):
+                from modules.ingestion.hk_turnover import SOURCE
+                observed.append(r['amount']);source.append(SOURCE);stamps.append(r['hkex_checked_at'])
             elif day==end and valid(r.get('amount')) and closed_quote(
                     {'volume':r['volume'][-1],'timestamp':r.get('amount_timestamp')},m,end,confirmed_daily=True):
                 # Today's amount was collected on the same Tencent close as the price.
@@ -322,7 +356,7 @@ def features(data):
     result=[]
     for a in data['rows']:
         p,v=a['prices'],a['volume']
-        if (not equity(a['symbol'],a['name'],m) or a['cap'] < TIERS[m][-1] or len(p)!=60 or len(v)!=60 or not all(math.isfinite(x) and x>0 for x in p)
+        if (not equity(a['symbol'],a['name'],m) or a['cap'] < TIERS[m][-1] or len(p)!=60 or len(v)!=60 or v[-1]<=0 or not all(math.isfinite(x) and x>0 for x in p)
                 or not all(math.isfinite(x) and x>=0 for x in v)
                 or any(not .55 < y/x < 1.8 for x,y in zip(p,p[1:]))):
             continue
@@ -353,11 +387,15 @@ def features(data):
     return result
 
 
-def shortlist(data, rows=None, *, legacy=False):
+def shortlist(data, rows=None, *, legacy=False, v6=False):
     if rows is None:
         rows=features(data)
     if len(rows)<30 or len(rows)<.65*data['counts']['sampled'] or data['counts']['quotes']<.7*data['counts']['pool']:
         raise ValueError('insufficient validated market coverage')
+    if not legacy and not v6:
+        from modules.monitor import trend_stages
+        data['themes']=trend_stages.paths(data,rows)
+        return trend_stages.select(rows)
     keys=('return_20d','return_60d','liquidity','volume_ratio','drawdown','risk')
     values={k:[r[k] for r in rows] for k in keys}
     passed=[]
@@ -437,11 +475,19 @@ def rank(data, lookup, capture=None, *, frozen_proofs=None):
     data['control_universe']=[r['symbol'] for r in rows]
     signals=scan(data,rows)
     candidates=shortlist(data,rows)
+    from modules.monitor import trend_stages
     baseline=shortlist(data,rows,legacy=True)
+    shadow=shortlist(data,rows,v6=True)
+    tracks=data.get('tracking',{})
+    signals=trend_stages.annotate(data,rows,candidates,signals,tracks)
+    data['simple_20s']=[r['symbol'] for r in sorted(rows,key=lambda r:(-r['return_20s_pct'],r['symbol']))[:10]]
+    data['observed']=[r['symbol'] for r in rows]
+    data['states']={r['symbol']:{k:r[k] for k in trend_stages.STAGE_FIELDS+('tags',) if k in r}
+                    for r in rows if r['symbol'] in data.get('follow',())}
     m=data['market']
     info={}
     # Size each enrichment request within the existing US provider limit.
-    symbols=list(dict.fromkeys(r['symbol'] for r in candidates+baseline))
+    symbols=list(dict.fromkeys(r['symbol'] for r in candidates+baseline+shadow))
     for start in range(0,len(symbols) if frozen_proofs is None else 0,8):
         batch=symbols[start:start+8]
         try:
@@ -449,7 +495,7 @@ def rank(data, lookup, capture=None, *, frozen_proofs=None):
         except Exception:
             continue
     end=date.fromisoformat(data['session_date'])
-    for r in candidates+baseline:
+    for r in candidates+baseline+shadow:
         payload=info.get(r['symbol']) or {}
         for k,v in payload.items():
             if k.startswith('inst_') or k in ('capital_signal','capital_signal_coverage'):
@@ -471,6 +517,13 @@ def rank(data, lookup, capture=None, *, frozen_proofs=None):
             r['catalyst_tags']+=' · 持仓数据 '+proof['asof']
         for k in ('return_20d','return_60d','return_pct','ma_gap_pct','high_gap_pct'):
             r[k]=round(r[k],2)
+    for r in candidates:
+        r['inst_used']=False
+        r['trend_score']=round(r['base_score'],2)
+        if r.get('institution_evidence'):
+            r['catalyst_tags']+='（仅供参考）'
+    shadow.sort(key=lambda r:(-r['trend_score'],r['symbol']))
+    data['v6_groups']={g:[r['symbol'] for r in shadow if r['profile']==g] for g in ('steady','jump','swing')}
     baseline.sort(key=lambda r:(-r['trend_score'],r['symbol']))
     data['legacy']=[r['symbol'] for r in baseline]
     data['legacy_groups']={g:[r['symbol'] for r in baseline if r['profile']==g] for g in ('steady','swing')}
@@ -484,7 +537,7 @@ def rank(data, lookup, capture=None, *, frozen_proofs=None):
     steady,jump,swing=([r for r in previous if r['profile']==g] for g in ('steady','jump','swing'))
     if capture is not None:
         capture.extend(previous)
-    return dict(version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
+    return dict(themes=data['themes'],version=VERSION,session_date=str(end),market=m,generated_at=datetime.now(BJT).isoformat(),
                 counts=dict(data['counts'],ranking_pool=len(rows),
                             cash20=sum(r['liquidity_basis']=='reported_20' for r in rows),
                             cash40=sum(r['turnover_ratio_basis']=='reported_40' for r in rows),sector_coverage=sum(bool(r['sector']) for r in rows),
@@ -509,6 +562,9 @@ def read_board(root, market, now):
             for group in (markets[m],signals[m],jump[m],swing[m]):
                 add_labels(group,labels)
             meta[m]={k:board[k] for k in ('session_date','generated_at','counts')}
+            meta[m]['themes']=board.get('themes',[])
+            for k in ('tracked_count','tracked_missing'):
+                meta[m][k]=board['counts'].get(k)
             counts=meta[m]['counts']
             if 'ranking_pool' not in counts or (labels and counts.get('sector_coverage',0)<counts['ranking_pool']):
                 try:

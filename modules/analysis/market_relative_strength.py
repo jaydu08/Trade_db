@@ -8,9 +8,12 @@ import math
 import os
 import statistics
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
+from modules.listed_instruments import resolve
+from modules.market_sessions import archive_trading_day, HK_HALF_DAYS, NY, us_close_at
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCHMARK_DIR = ROOT / "data" / "market_relative_strength"
@@ -25,6 +28,20 @@ def _finite(value):
         return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
+
+
+def asof_close(market, session, timestamp, checked=None):
+    zone = NY if market == "US" else ZoneInfo("Asia/Shanghai")
+    hour = 15 if market == "CN" else 12 if session in HK_HALF_DAYS else 16
+    close = us_close_at(session) if market == "US" else dt.datetime.combine(session, dt.time(hour), zone)
+    try:
+        stamp = dt.datetime.fromisoformat(str(timestamp).replace("/", "-"))
+        stamp = stamp.astimezone(zone) if stamp.tzinfo else stamp.replace(tzinfo=zone)
+    except (TypeError, ValueError):
+        return None
+    if stamp.date() != session or stamp < close or (checked and stamp > checked):
+        return None
+    return stamp
 
 
 def _fetch_sina_index_return(market: str, target_date: dt.date):
@@ -54,7 +71,7 @@ def _fetch_sina_index_return(market: str, target_date: dt.date):
     else:
         pct = _finite(parts[2])
         asof = parts[3]
-    if pct is None or str(target_date) not in asof.replace("/", "-"):
+    if pct is None or not asof_close(market, target_date, asof):
         raise ValueError(f"stale or invalid {market} benchmark quote: {asof}")
     return {"return_pct": round(pct, 4), "basis": name, "source": "Sina index quote", "asof": asof}
 
@@ -66,7 +83,7 @@ def fetch_index_return(market: str, target_date: dt.date):
         from modules.ingestion.tencent_quote import fetch_quotes
         code = {'CN': 'sh000300', 'HK': 'HSI', 'US': 'INX'}[market]
         quote = fetch_quotes([code], market).get(code)
-        if not quote or str(target_date) not in quote['timestamp']:
+        if not quote or not asof_close(market, target_date, quote.get('timestamp')) or _finite(quote.get('pct_chg')) is None:
             raise ValueError('Tencent benchmark unavailable or stale: ' + market)
         return {'return_pct': round(quote['pct_chg'], 4), 'basis': INDEXES[market][1],
                 'source': 'Tencent index quote', 'asof': quote['timestamp']}
@@ -78,7 +95,8 @@ def liquid_stock_median(frame, market: str):
     returns = []
     for row in frame.to_dict("records"):
         name = str(row.get("名称", "") or "").lower()
-        if any(word in name for word in ("etf", "基金", "两倍", "三倍", "杠杆", "反向", "做空", "做多")):
+        if resolve(market, row.get("代码"), name) or any(
+                word in name for word in ("etf", "基金", "两倍", "三倍", "杠杆", "反向", "做空", "做多")):
             continue
         amount = _finite(row.get("成交额"))
         price = _finite(row.get("最新价"))
@@ -90,20 +108,23 @@ def liquid_stock_median(frame, market: str):
     return {
         "return_pct": round(statistics.median(returns), 4),
         "basis": "同日流动性普通股涨幅中位数（非指数）",
-        "source": "Sina stock quote cross-section",
+        "source": "Same-session stock quote cross-section",
         "sample_size": len(returns),
     }
 
 
 def build_benchmark(frame, market: str, target_date: dt.date):
+    session = archive_trading_day(market, target_date)
+    if session is None:
+        return None
     try:
-        result = fetch_index_return(market, target_date)
+        result = fetch_index_return(market, session)
     except (requests.RequestException, ValueError, IndexError) as exc:
         result = liquid_stock_median(frame, market)
         if result is None:
             return None
         result["index_error"] = str(exc)[:160]
-    return {"market": market, "date": target_date.isoformat(), **result}
+    return {"market": market, "date": target_date.isoformat(), "session_date": str(session), **result}
 
 
 def save_benchmark(payload: dict):
@@ -134,7 +155,7 @@ def qualifies(market: str, symbol: str, stock_return_pct: float, benchmark_pct: 
     if market == "CN":
         if str(symbol).startswith(("30", "688")):
             absolute_floor, relative_floor = 3.5, 4.0
-        elif str(symbol).startswith(("8", "4")):
+        elif str(symbol).startswith(("8", "4", "92")):
             absolute_floor, relative_floor = 4.0, 5.0
         else:
             absolute_floor, relative_floor = 2.0, 3.0

@@ -1812,6 +1812,15 @@ def get_heatmap_trend_push(
     except Exception:
         raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
 
+    if days == 1:
+        # The producer has the full (including down / flat) peer cross-section.
+        # Never reconstruct daily picks from winners-only DailyRank rows.
+        from modules.analysis.daily_peers import quota
+        from modules.analysis.market_relative_strength import load_benchmark
+        daily = get_heatmap(date=str(target_date), market=market_filter, user=user)
+        return dict(daily, mode="trend_push_daily", days=1, quota=quota(market_filter),
+                    relative_strength_benchmark=load_benchmark(market_filter, target_date))
+
     cache_key = f"api_heatmap_trend_push_v12_{market_filter}_{target_date}_{days}"
     cached = get_cache(cache_key) if not force_refresh else None
     if isinstance(cached, dict):
@@ -1825,10 +1834,6 @@ def get_heatmap_trend_push(
         from modules.monitor.trend_service import TrendCalculator
         from modules.monitor.trend_report_service import TrendReportService
         from modules.monitor.industry_intel import enrich_industry_labels
-        from modules.analysis.market_relative_strength import load_benchmark, qualifies
-
-        benchmark = load_benchmark(market_filter, target_date) if days == 1 else None
-
         def _env_int(name: str, default: int) -> int:
             try:
                 val = int(os.getenv(name, str(default)) or default)
@@ -1900,42 +1905,6 @@ def get_heatmap_trend_push(
                 return 0.0, latest_price, ""
             return round((latest_price - base_price) / base_price * 100, 2), latest_price, str(latest_date)
 
-        def _env_float(name: str, default: float) -> float:
-            try:
-                val = float(os.getenv(name, str(default)) or default)
-                return val
-            except Exception:
-                return default
-
-        cn_near_limit_low = _env_float("CN_HEAT_NEAR_LIMIT_LOW", 0.97)
-        cn_near_limit_high = _env_float("CN_HEAT_NEAR_LIMIT_HIGH", 1.03)
-        cn_trend_20cm_bonus = _env_float("HEATMAP_TREND_CN_20CM_BONUS", 1.05)
-
-        def _cn_daily_limit_pct(symbol: str) -> float:
-            sym = str(symbol or "").strip()
-            if sym.startswith(("30", "688")):
-                return 20.0
-            if sym.startswith(("8", "4")):
-                return 30.0
-            return 10.0
-
-        def _return_score(mkt: str, item: dict) -> float:
-            ret = _safe_float(item.get("return_pct"))
-            if mkt != "CN" or days != 1:
-                return ret
-
-            symbol = str(item.get("symbol", "") or "").strip()
-            limit = _cn_daily_limit_pct(symbol)
-            normalized = ret / limit if limit > 0 else 0.0
-            if cn_near_limit_low <= normalized <= cn_near_limit_high:
-                normalized = 1.0
-            normalized = max(0.0, min(1.2, normalized))
-
-            score = normalized * 10.0
-            if symbol.startswith(("30", "688")) and ret > 10.0:
-                score *= max(1.0, cn_trend_20cm_bonus)
-            return score
-
         def _market_cap_multiplier(mkt: str, item: dict) -> float:
             if mkt == "CN":
                 cap = _safe_float(item.get("total_mv_100m"))
@@ -1987,7 +1956,6 @@ def get_heatmap_trend_push(
 
             by_symbol = {}
             reason_records = {}
-            daily_return_map = {}
             for r in seed_rows:
                 sym = _normalize_symbol(r.symbol)
                 if not sym:
@@ -2013,12 +1981,12 @@ def get_heatmap_trend_push(
                 amount = _safe_float(r.amount)
                 if market_filter == "CN" and (amount < 200000000 or pct < 2.0):
                     continue
-                if market_filter == "HK" and (amount < (100000000 if benchmark else 500000000) or pct < (1.0 if benchmark else 3.0)):
+                if market_filter == "HK" and (amount < 500000000 or pct < 3.0):
                     continue
                 if market_filter == "US":
                     if TrendCalculator._is_leveraged_like(f"{sym} {str(r.name or '')}"):
                         continue
-                    if amount < 20000000 or pct < (1.5 if benchmark else 3.0):
+                    if amount < 20000000 or pct < 3.0:
                         continue
                 rec = by_symbol.setdefault(sym, {
                     "symbol": sym,
@@ -2030,14 +1998,6 @@ def get_heatmap_trend_push(
                 })
                 if r.name and not rec.get("name"):
                     rec["name"] = str(r.name or "")
-                if r.date == target_date:
-                    daily_return_map[sym] = {
-                        "return_pct": pct,
-                        "price": _safe_float(r.price),
-                        "amount": amount,
-                        "turnover_rate": _safe_float(r.turnover_rate),
-                        "name": str(r.name or ""),
-                    }
                 if amount > _safe_float(rec.get("amount")):
                     rec["amount"] = amount
                     rec["turnover_rate"] = _safe_float(r.turnover_rate)
@@ -2074,50 +2034,25 @@ def get_heatmap_trend_push(
             sym = _normalize_symbol(r.symbol)
             price = _safe_float(r.price)
             amount = _safe_float(r.amount)
-            pct = _safe_float(r.change_pct)
-            if sym and r.date == target_date and sym not in daily_return_map:
-                daily_return_map[sym] = {
-                    "return_pct": pct,
-                    "price": price,
-                    "amount": amount,
-                    "turnover_rate": _safe_float(r.turnover_rate),
-                    "name": str(r.name or ""),
-                }
             if sym and price > 0 and r.date not in series_map.setdefault(sym, {}):
                 series_map[sym][r.date] = (price, amount, str(r.name or ""), _safe_float(r.turnover_rate))
 
         from modules.listed_instruments import resolve as listed_product
         processed = []
         for sym, rec in by_symbol.items():
-            if days == 1:
-                daily = daily_return_map.get(sym) or {}
-                ret = _safe_float(daily.get("return_pct"))
-                current_price = _safe_float(daily.get("price"))
-                price_date = str(target_date) if current_price > 0 else ""
-                if current_price <= 0 or not price_date:
-                    continue
-                if _safe_float(daily.get("amount")) > _safe_float(rec.get("amount")):
-                    rec["amount"] = _safe_float(daily.get("amount"))
-                if daily.get("name") and not rec.get("name"):
-                    rec["name"] = str(daily.get("name") or "")
-                if _safe_float(daily.get("turnover_rate")) > 0:
-                    rec["turnover_rate"] = _safe_float(daily.get("turnover_rate"))
-                if benchmark and not qualifies(market_filter, sym, ret, benchmark["return_pct"]):
-                    continue
-            else:
-                series = [(d, vals[0], vals[1]) for d, vals in sorted((series_map.get(sym) or {}).items()) if vals[0] > 0]
-                ret, current_price, price_date = _series_return(series, days)
-                if current_price <= 0 or not _fresh_enough(price_date):
-                    continue
-                latest_vals = (series_map.get(sym) or {}).get(dt.date.fromisoformat(price_date), None)
-                if latest_vals:
-                    latest_amount = _safe_float(latest_vals[1])
-                    if latest_amount > _safe_float(rec.get("amount")):
-                        rec["amount"] = latest_amount
-                    if latest_vals[2] and not rec.get("name"):
-                        rec["name"] = latest_vals[2]
-                    if latest_vals[3] > 0:
-                        rec["turnover_rate"] = latest_vals[3]
+            series = [(d, vals[0], vals[1]) for d, vals in sorted((series_map.get(sym) or {}).items()) if vals[0] > 0]
+            ret, current_price, price_date = _series_return(series, days)
+            if current_price <= 0 or not _fresh_enough(price_date):
+                continue
+            latest_vals = (series_map.get(sym) or {}).get(dt.date.fromisoformat(price_date), None)
+            if latest_vals:
+                latest_amount = _safe_float(latest_vals[1])
+                if latest_amount > _safe_float(rec.get("amount")):
+                    rec["amount"] = latest_amount
+                if latest_vals[2] and not rec.get("name"):
+                    rec["name"] = latest_vals[2]
+                if latest_vals[3] > 0:
+                    rec["turnover_rate"] = latest_vals[3]
             if listed_product(market_filter,sym,rec.get('name')):
                 continue
             reasons = reason_records.get(sym, []) or []
@@ -2126,7 +2061,7 @@ def get_heatmap_trend_push(
             item.update({
                 "current_price": current_price,
                 "return_pct": ret,
-                "relative_strength_pct": round(ret - benchmark["return_pct"], 3) if benchmark and days == 1 else None,
+                "relative_strength_pct": None,
                 "price_date": price_date,
                 "reason_records": reasons,
                 "aggregated_reason": aggregated_reason,
@@ -2135,7 +2070,7 @@ def get_heatmap_trend_push(
             processed.append(item)
 
         for item in processed:
-            item["return_score"] = round(_return_score(market_filter, item), 4)
+            item["return_score"] = round(_safe_float(item.get("return_pct")), 4)
 
         processed.sort(
             key=lambda x: (_safe_float(x.get("return_score", x.get("return_pct"))), _safe_float(x.get("signal_strength")), _safe_float(x.get("amount"))),
@@ -2188,7 +2123,7 @@ def get_heatmap_trend_push(
             signal_strength = _safe_float(item.get("signal_strength"))
             freshness_factor = min(1.25, 0.85 + signal_strength * 0.18)
             item["mcap_mult"] = mcap_mult
-            item["return_score"] = round(_return_score(market_filter, item), 4)
+            item["return_score"] = round(_safe_float(item.get("return_pct")), 4)
             item["trend_score"] = round(_safe_float(item.get("return_score", item.get("return_pct"))) * freshness_factor * 0.95 * mcap_mult, 2)
             final_rows.append(item)
 
@@ -2228,7 +2163,7 @@ def get_heatmap_trend_push(
                 "return_score": _safe_float(s.get("return_score", s.get("return_pct"))),
                 "signal_strength": _safe_float(s.get("signal_strength")),
                 "relative_strength_pct": s.get("relative_strength_pct"),
-                "relative_strength_basis": benchmark["basis"] if benchmark and days == 1 else None,
+                "relative_strength_basis": None,
                 "mcap_mult": _safe_float(s.get("mcap_mult"), 1.0),
                 "days_on_list": days_on_list,
                 "price_date": str(s.get("price_date", "") or ""),
@@ -2240,7 +2175,7 @@ def get_heatmap_trend_push(
             "days": days,
             "market": market_filter,
             "quota": quota,
-            "relative_strength_benchmark": benchmark if days == 1 else None,
+            "relative_strength_benchmark": None,
             "items": items,
         }
         set_cache(cache_key, payload, ttl=600)

@@ -128,7 +128,7 @@ def _obtain(folder, fund, end):
     return fresh
 
 
-def catalog(market, end, folder, *, conflicts=None, include_primary=False):
+def catalog(market, end, folder, *, conflicts=None, include_primary=False, cache_only=False):
     """Return additions by default. Conflicts are also excluded from lower-priority sources."""
     if market not in SUPPLEMENTS:
         return {}
@@ -154,9 +154,15 @@ def catalog(market, end, folder, *, conflicts=None, include_primary=False):
     for fund in HOLDINGS[market]:
         include(fund,_read(folder/f'{fund}.sectors.json',end),True)
     funds = SUPPLEMENTS[market]
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        for fund,data in zip(funds,workers.map(lambda f:_obtain(folder,f,end),funds)):
-            include(fund,data,False)
+    if cache_only:
+        for fund in funds:
+            data = _read(folder / f'{fund}.listed-v1.json',end)
+            if data.get('fund') == fund:
+                include(fund,data,False)
+    else:
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            for fund,data in zip(funds,workers.map(lambda f:_obtain(folder,f,end),funds)):
+                include(fund,data,False)
     result = {}
     for symbol,rows in hits.items():
         if not rows[0][2] or len({row[2] for row in rows})!=1:

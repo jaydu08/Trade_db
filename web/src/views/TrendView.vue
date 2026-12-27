@@ -4,6 +4,7 @@ import { ElMessage, ElDrawer, ElPagination, ElTable, ElTableColumn, ElTooltip, E
 import api from '../api'
 import HeatmapView from './HeatmapView.vue'
 import RotationTable, { type SectorRotation } from '../components/RotationTable.vue'
+import MarketThemes, { type MarketTheme } from '../components/MarketThemes.vue'
 
 interface CapitalSignalItem {
   label: string
@@ -63,6 +64,16 @@ interface StockEvidence {
   note?: string
 }
 
+interface LongContext {
+  quality: 'ok' | 'partial' | 'missing'
+  risk_flags?: string[]
+  return_120s_pct?: number | null
+  return_250s_pct?: number | null
+  high_gap_250s_pct?: number | null
+  source?: string
+  checked_at?: string
+}
+
 interface TrendItem {
   rank: number
   symbol: string
@@ -118,13 +129,36 @@ interface TrendItem {
   relative_rank_change_pp?: number
   volume_ratio?: number
   high_gap_pct?: number
+  stage?: string
+  coverage?: string
+  change?: 'new' | 'changed' | 'ongoing' | 'unknown'
+  reasons: string[]
+  risk_flags: string[]
+  peer_excess_5s_pp?: number
+  peer_wins_4w?: number
+  defense_pp?: number
+  defense_days?: number
+  prior_39s_pct?: number
+  return_20s_pct?: number
+  long_context?: LongContext
+  turnover_ratio_basis?: string
 }
 
 type TrendMode = 'hot' | 'daily' | 'slow' | 'rotation'
 type SlowProfile = 'steady' | 'jump' | 'swing'
 const profiles: Record<SlowProfile, string> = { steady: '稳步上行', jump: '跳涨型', swing: '高波动' }
-const signalOptions = ['趋势启动', '趋势回调', '独立走强', '独立走弱']
+const originalSignals = ['趋势启动', '趋势回调', '独立走强', '独立走弱']
+const signalOptions = ['启动观察', '趋势启动', '突破确认', '趋势回调', '回调转强', '独立走强', '持续独强', '独立走弱',
+  '趋势破坏', '突破失败', '放量滞涨', '加速过热', '行业退潮']
+const allSignals = '全部信号'
+const changedSignals = '新增或变化'
+const riskSignals = '风险提示'
+const changeLabels = { new: '新增', changed: '变化', ongoing: '延续', unknown: '上期不可比' }
 interface TrendCacheEntry {
+  version?: string
+  themes?: MarketTheme[]
+  trackedCount?: number
+  trackedMissing?: number
   asof?: string
   pending?: boolean
   valid?: number
@@ -150,6 +184,7 @@ const labels: Record<string,string> = {CN:'A 股',HK:'港股',US:'美股'}
 const pulse = ref<Record<string,any>>({})
 const profile = ref<SlowProfile>('steady')
 const signalFilter = ref('')
+const extraMetrics = ref(false)
 const rotationDays = ref(7)
 const rotationWindows = [3, 7, 14, 30]
 function selectProfile(key: SlowProfile) {
@@ -178,6 +213,19 @@ function pathFor(values:number[]){
 function signed(n:number){
   return Number.isFinite(n) ? (n>0?'+':'')+n.toFixed(2)+'%' : '—'
 }
+function pp(n?: number) {
+  return n != null && Number.isFinite(n) ? formatSigned(n, 1) + 'pp' : '—'
+}
+function changed(row: TrendItem) {
+  return row.change === 'new' || row.change === 'changed'
+}
+function changeLabelFor(row: TrendItem) {
+  return row.change ? changeLabels[row.change] : ''
+}
+function secondaryTags(row: TrendItem) {
+  const other = [...new Set([...row.risk_flags, ...row.tags])]
+  return other.filter(t => t !== row.stage)
+}
 const daysOptions = [1, 3, 7, 14, 30, 60, 90, 180]
 const activeMode = ref<TrendMode>('hot')
 const showingSignals = computed(() => activeMode.value === 'slow' && !!signalFilter.value)
@@ -193,6 +241,7 @@ const narrativeLoading = ref(false)
 const narrativeError = ref('')
 type NarrativeTarget = Pick<TrendItem, 'symbol' | 'name' | 'market' | 'catalyst_tags'>
 const narrativeRow = ref<NarrativeTarget | null>(null)
+const narrativeTrend = ref<TrendItem | null>(null)
 const narrative = ref<StockNarrative | null>(null)
 const narrativeCache = new Map<string, StockNarrative>()
 const evidenceCache = new Map<string, StockEvidence>()
@@ -221,7 +270,8 @@ async function loadEvidence(row: NarrativeTarget, key: string, requestId: number
   }
 }
 
-async function openNarrative(row: NarrativeTarget) {
+async function openNarrative(row: NarrativeTarget | TrendItem) {
+  narrativeTrend.value = activeMode.value === 'slow' && 'tags' in row ? row : null
   narrativeRow.value = row
   narrativeVisible.value = true
   narrativeError.value = ''
@@ -313,6 +363,15 @@ function normalizeTrendItems(mkt: string, items: any[], mode: TrendMode): TrendI
     dd: item.drawdown, flags: item.flags || [], spark: item.spark || [], sector: item.sector,
     inst_used: item.inst_used, above_days: item.above_days,
     tags: Array.isArray(item.tags) ? item.tags : [],
+    change: item.change, coverage: item.coverage, stage: item.stage,
+    risk_flags: Array.isArray(item.risk_flags) ? item.risk_flags : [],
+    reasons: Array.isArray(item.reasons) ? item.reasons : [],
+    peer_wins_4w: item.peer_wins_4w, peer_excess_5s_pp: item.peer_excess_5s_pp, defense_pp: item.defense_pp,
+    defense_days: item.defense_days, prior_39s_pct: item.prior_39s_pct, return_20s_pct: item.return_20s_pct,
+    long_context: item.long_context?.quality && item.long_context.quality !== 'missing' &&
+      [item.long_context.return_120s_pct, item.long_context.return_250s_pct, item.long_context.high_gap_250s_pct].some(Number.isFinite)
+      ? item.long_context : undefined,
+    turnover_ratio_basis: item.turnover_ratio_basis,
     ex_best_pct: item.ex_best_pct, positive_weeks: item.positive_weeks, best_day_pct: item.best_day_pct,
     residual_z: item.residual_z, volume_ratio: item.volume_ratio, high_gap_pct: item.high_gap_pct,
     return_5s: item.return_5s, relative_rank_change_pp: item.relative_rank_change_pp,
@@ -379,6 +438,10 @@ async function fetchTrend(force = false) {
     const sourceItems = Array.isArray(raw[market]) ? raw[market] : []
     const nextItems = normalizeTrendItems(market, sourceItems, mode)
     trendCache.value = { ...trendCache.value, [key]: { items: nextItems, ts: Date.now(),
+      version: res.data.version,
+      themes: res.data.meta?.[market]?.themes,
+      trackedCount: res.data.meta?.[market]?.tracked_count,
+      trackedMissing: res.data.meta?.[market]?.tracked_missing,
       asof: res.data.meta?.[market]?.session_date, pending: res.data.meta?.[market]?.pending,
       valid: res.data.meta?.[market]?.counts?.ranking_pool ?? res.data.meta?.[market]?.counts?.valid, base: res.data.meta?.[market]?.baseline_date,
       eligible: res.data.meta?.[market]?.counts?.eligible,
@@ -417,9 +480,30 @@ const profileCounts = computed(() => ({
   jump: currentCache.value?.jumpCount,
   swing: currentCache.value?.swingCount,
 }))
-const signalGroups = computed(() => signalOptions.map(label => ({
-  label, rows: (currentCache.value?.signals || []).filter(row => row.tags.includes(label)),
-})))
+const staged = computed(() => activeMode.value === 'slow' &&
+  (currentCache.value?.version === 'slow-7' || !!currentCache.value?.themes || !!currentCache.value?.signals?.some(r => r.stage)))
+const changesUnknown = computed(() => !!currentCache.value?.signals?.length &&
+  currentCache.value.signals.every(row => row.change === 'unknown'))
+const emptyText = computed(() => {
+  if (failure.value) return failure.value
+  if (currentCache.value?.pending || !currentCache.value) return '同窗口数据不足，暂不排名'
+  if (showingSignals.value && !currentCache.value.signals) return '本期暂无信号数据'
+  if (showingSignals.value && signalFilter.value === changedSignals && changesUnknown.value)
+    return '上期不可比，暂不判断新增或变化'
+  return '本期没有符合条件的标的'
+})
+const signalGroups = computed(() => {
+  const rows = currentCache.value?.signals || []
+  const labels = new Set([...(staged.value ? signalOptions : originalSignals), ...rows.flatMap(row => row.tags)])
+  return [
+    { label: allSignals, rows },
+    ...(staged.value ? [
+      { label: changedSignals, rows: rows.filter(changed) },
+      { label: riskSignals, rows: rows.filter(row => row.risk_flags.length) },
+    ] : []),
+    ...Array.from(labels, label => ({ label, rows: rows.filter(row => row.tags.includes(label)) })),
+  ]
+})
 const currentItems = computed<TrendItem[]>(() => {
   if (showingSignals.value) {
     return (signalGroups.value.find(group => group.label === signalFilter.value)?.rows || [])
@@ -428,7 +512,7 @@ const currentItems = computed<TrendItem[]>(() => {
   if (activeMode.value === 'slow' && profile.value !== 'steady') return currentCache.value?.[profile.value] || []
   return currentCache.value?.items || []
 })
-watch([profile,signalFilter],resetTableState)
+watch([profile,signalFilter,extraMetrics],resetTableState)
 const isRefreshingCurrent = computed(() => refreshingKey.value === makeCacheKey())
 const currentCacheAgeText = computed(() => {
   const ts = currentCache.value?.ts || 0
@@ -650,7 +734,10 @@ function handleSortChange(payload: any) {
         </div>
         <select v-if="currentCache?.signals || showingSignals" v-model="signalFilter" class="signals" :class="{chosen:showingSignals}" aria-label="按信号查看候选">
           <option value="">按信号查看</option>
-          <option v-for="group in signalGroups" :key="group.label" :value="group.label">{{ group.label }} · {{ group.rows.length }}</option>
+          <option v-for="group in signalGroups" :key="group.label" :value="group.label"
+                  :disabled="group.label===changedSignals && changesUnknown">
+            {{ group.label }} · {{ group.label===changedSignals && changesUnknown ? '—' : group.rows.length }}
+          </option>
         </select>
       </template>
       <button v-if="!(activeMode === 'hot' && activeDays === 1) && !(compact && activeMode==='slow')" class="refresh-btn" :disabled="isRefreshingCurrent" @click="fetchTrend(true)">
@@ -671,6 +758,16 @@ function handleSortChange(payload: any) {
       <span v-else-if="currentCache?.pending">同一窗口的行情不足，暂停排名</span>
       <span v-else-if="!currentCache?.asof">{{ currentCacheAgeText }}</span>
     </div>
+    <div v-if="staged && currentCache?.signals" class="scan-shortcuts">
+      <button v-for="g in signalGroups.slice(0,3)" :key="g.label" :aria-pressed="signalFilter===g.label"
+              :disabled="g.label===changedSignals && changesUnknown"
+              :class="{ risk: g.label === riskSignals }" @click="signalFilter = signalFilter === g.label ? '' : g.label">
+        {{ g.label }} <b>{{ g.label===changedSignals && changesUnknown ? '—' : g.rows.length }}</b>
+      </button>
+      <span v-if="changesUnknown">上期不可比，暂不判断新增</span>
+      <button v-if="!showingSignals" class="more" :aria-pressed="extraMetrics" @click="extraMetrics = !extraMetrics">{{ extraMetrics ? '收起指标' : '更多指标' }}</button>
+    </div>
+    <MarketThemes v-if="staged && currentCache?.themes?.length" :themes="currentCache.themes" />
     <div v-if="currentCache?.sectorLeaders?.length" class="sector-line">
       <b>行业同涨</b>
       <span v-for="g in currentCache.sectorLeaders" :key="g.name">{{ g.name }}　<strong class="pct-up">{{ signed(g.median_pct) }}</strong>　{{g.up}} / {{g.count}} 涨</span>
@@ -678,23 +775,36 @@ function handleSortChange(payload: any) {
     <details class="slow-help" v-if="activeMode==='hot'">
       <summary>{{ live ? '盘中数据如何解读？' : '涨幅、强度与排序口径' }}</summary>
       <p v-if="live">原实时算法，更新价格可能来自不同盘口时刻，使用原趋势分，不能和收盘榜直接比较。</p>
-      <p v-else>按自然日回溯，休市取前一个交易日。仅展示起止日齐全且上涨的标的，强度按同窗口全部有效样本计算。价格强度占 75%，末日成交额分位占 15%，近期进入趋势池的天数占 10%。成交额缺失则其余权重归一。价格未统一复权，留意分红和拆股。仅覆盖归档样本，长周期可含通过收盘校验的 Yahoo 日线，180 日覆盖较窄。</p>
-      <p v-if="!live && currentCache?.valid">行业标签覆盖 {{ currentCache.sectorCoverage ?? '—' }} / {{ currentCache.valid }} 只。同行至少 5 只，超过一半上涨且收益中位数高于零和同池中位数，按中位数取前 3 组。行业同涨仅描述样本，不参与热门榜打分。</p>
+      <p v-else>按自然日回溯，休市取前一个交易日。仅展示起止日齐全且上涨的标的，强度按同窗口全部有效样本计算。按本期涨幅排名，评分为同池涨幅百分位。成交额和上榜次数只作参考。剔除自身后有至少 5 只同行，才显示相对同行涨幅。价格未统一复权，留意分红和拆股。仅覆盖归档样本，长周期可含通过收盘校验的 Yahoo 日线，180 日覆盖较窄。</p>
+      <p v-if="!live && currentCache?.valid">行业标签覆盖 {{ currentCache.sectorCoverage ?? '—' }} / {{ currentCache.valid }} 只。行业共振要求组内至少 5 只，超过一半上涨且收益中位数高于零和同池中位数，按中位数取前 3 组。行业同涨仅描述样本，不参与热门榜打分。</p>
     </details>
     <details v-if="showingSignals" class="slow-help">
       <summary>这些信号意味着什么？</summary>
-      <p>四类信号都要求流动性达到同池 P20，量比为最近 5 个交易日的成交量中位数除以此前 20 个交易日的中位数。每只股票可以有多个信号。</p>
+      <p v-if="staged">有新增标签的标的优先，再按风险、确认类信号及异常程度排列。同一标的只列一行，多个信号可重叠。上期不可比时不判断新增。点击股票查看具体依据。</p>
+      <p>量比为最近 5 个交易日的成交量中位数除以此前 20 个交易日的中位数。20 日和 60 日涨幅按自然日回溯。</p>
+      <p v-if="staged">同行超额比较最近 5 个交易日的涨幅。近 4 段每段 5 个交易日，记录跑赢同行的段数。pp 表示百分点。抗跌表现取近 20 个交易日同池下跌时的日均超额。</p>
+      <p v-if="staged"><b>启动观察</b>　温和放量接近前 20 日收盘高点。<b>突破确认</b>　此前启动后守住突破位，收盘不低于突破日。<b>回调转强</b>　前一交易日缩量回调，今天放量收在 20 日线和前三日收盘价上方。</p>
+      <p v-if="staged"><b>持续独强</b>　连续 4 段跑赢同行，最近 5 个交易日跑赢至少 2 个百分点且异常度至少 +1σ。<b>风险提示</b>　包括独立走弱、趋势破坏、突破失败、放量滞涨、加速过热和行业退潮。</p>
       <p><b>趋势启动</b>　此前 40 个交易日涨跌在 ±15% 以内，最近 5 个交易日上涨，强度进入同池前 20%，较前 5 日提升至少 25 个分位点。收盘突破此前 20 个交易日高点，量比至少 1.2 倍。</p>
       <p><b>趋势回调</b>　近 60 个自然日上涨且强度进入同池前 30%，距近 60 个交易日收盘高点回落 4% 到 15%。最近 5 个交易日下跌缩量，20 日均线仍高于 60 日均线。</p>
       <p><b>独立走强或走弱</b>　剔除同池和同行影响，最近 5 个交易日累计残差达到 +2σ 且上涨，或达到 −2σ 及以下且下跌。σ 表示波动尺度，缺少可比样本时不判断。还需结合公告核实原因。</p>
     </details>
     <details v-else-if="activeMode === 'slow'" class="slow-help">
-      <summary>如何入选？机构持仓仅在有可核验数据时计分</summary>
+      <summary>如何入选？</summary>
+      <template v-if="staged">
+        <p v-if="currentCache?.trackedCount">近 20 个交易日上榜的 {{currentCache.trackedCount}} 只股票继续跟踪，其中 {{currentCache.trackedMissing}} 只缺少连续行情。离榜后仅有收盘价的股票只检查价格风险，不参与正式排名。</p>
+        <p>同池强度至少 P60，流动性至少 P20。近 20 个交易日、近 20 和 60 个自然日均须上涨，收盘不低于 20 日线，20 日线高于 60 日线至少 1%，距近 60 个交易日高点回撤不超过 15%。另筛选走势持续性。每组最多展示 10 只。</p>
+        <p>强度占 40%，按最近 20 个交易日和此前 39 个交易日分别比较，至少有 5 只其他同行时纳入同行排名。持续性占 30%，稳定性占 20%，相对自身的成交额变化占 10%。绝对成交额用于筛选，机构持仓仅作参考。</p>
+        <p>同行超额为近 5 个交易日涨幅减其他同行中位数，单位为百分点（pp）。近 4 段每段 5 个交易日，记录跑赢同行的段数。抗跌表现取近 20 个交易日同池下跌时的日均超额，至少需要 4 天下跌。可比样本不足时留空。</p>
+        <p>20 日和 60 日涨幅按自然日回溯，休市取此前交易日。高波动组优先识别深回撤、高波动和集中急涨。其余股票中，去掉最大涨幅日后近 20 个自然日收益不足原来一半的归跳涨型。点击公司名称查看信号依据和已核验的长期复权走势。短期价格未统一复权，留意分红和拆股。</p>
+      </template>
+      <template v-else>
       <p>近 40 个交易日最大回撤达到 25%，或近 20 个交易日对数收益均方根达到 4% 且处于同池最高一成，或有至少 3 天涨幅达到 8%，单列高波动。每组展示前 10 只。</p>
       <p v-if="currentCache?.jumpCount!=null">其余标的若剔除最大单日涨幅后，近 20 个自然日累计涨幅低于原来的一半，归为跳涨型。近 20 个交易日每 5 日算一段，观察 4 段里有几段上涨。</p>
       <p v-if="currentCache?.jumpCount!=null">20 / 60 自然日涨幅均须为正，按市值分档连续计分。使用不复权收盘价，基准日休市取此前交易日。</p>
-      <p>同池强度至少 P60，流动性至少 P20。P90 表示超过约 90% 的同市场候选。流动性以近 20 个交易日收盘价乘成交股数的中位数估算。收盘价不低于 20 日线，20 日线高于 60 日线至少 1%，距 60 日高点回撤不超过 15%。</p>
+      <p>同池强度至少 P60，流动性至少 P20。P90 表示超过约 90% 的同市场候选。流动性取近 20 个交易日成交额中位数，数据不全时以收盘价乘成交股数估算。收盘价不低于 20 日线，20 日线高于 60 日线至少 1%，距 60 日高点回撤不超过 15%。</p>
       <p>相对强度 30%、持续性 25%、流动性 20%、回撤与波动 15%、机构持仓变化 10%。同行至少 5 只才加入行业比较。持仓数据不足时按其余四项归一，入榜不代表机构正在买入。</p>
+      </template>
       <p v-if="currentCache?.valid">行业覆盖 {{currentCache.sectorCoverage}} / {{currentCache.valid}} 只，达标标的中 {{currentCache.sectorScored}} 只计入行业相对强度。</p>
       <template v-if="currentCache?.evaluation?.length">
         <b>上线后对照</b>
@@ -706,18 +816,36 @@ function handleSortChange(payload: any) {
         </p>
       </template>
     </details>
-    <el-table :key="makeCacheKey()+profile+signalFilter" :class="{'slow-board':activeMode==='slow'}" :empty-text="failure || (currentCache?.pending || !currentCache ? '同窗口数据不足，暂不排名' : showingSignals && !currentCache.signals ? '本期暂无信号数据' : '本期没有符合条件的标的')" :data="pagedItems" v-loading="loading" size="small" @sort-change="handleSortChange">
+    <el-table :key="makeCacheKey()+profile+signalFilter+extraMetrics" :class="{'slow-board':activeMode==='slow'}" :empty-text="emptyText" :data="pagedItems" v-loading="loading" size="small" @sort-change="handleSortChange">
       <el-table-column v-if="!compact" prop="rank" label="#" width="40" />
-      <el-table-column label="标的 / 公司资料" :min-width="compact ? 128 : activeMode==='slow' ? 136 : 152">
+      <el-table-column label="标的 / 公司资料" :min-width="compact ? (staged ? 113 : 128) : activeMode==='slow' ? 136 : 152">
         <template #default="{ row }">
           <button class="ticker" :title="row.sector_detail" @click="openNarrative(row)"><b>{{ row.name || row.symbol }} ↗</b><small>{{ row.symbol }} {{ row.sector }}</small><small v-if="compact && activeMode==='slow'">收盘 {{ row.price ? row.price.toFixed(2) : '—' }}</small></button>
-          <template v-for="tag in row.tags" :key="tag"><span v-if="tag!==signalFilter" class="signal-tag">{{ tag }}</span></template>
+          <template v-if="!staged"><template v-for="tag in row.tags" :key="tag"><span v-if="tag!==signalFilter" class="signal-tag">{{ tag }}</span></template></template>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="staged" label="阶段 / 风险" :min-width="compact ? 108 : 145">
+        <template #default="{row}">
+          <div :title="row.reasons.join(' · ')">
+            <b :class="{risk:row.risk_flags.includes(row.stage)}">{{ row.stage || '—' }}</b>
+            <span v-if="changed(row)" class="signal-tag">{{ changeLabelFor(row) }}</span>
+            <small v-else-if="showingSignals && row.change==='ongoing'" class="muted">延续</small>
+            <div v-if="secondaryTags(row).length" class="sub-tags">
+              <span v-for="tag in secondaryTags(row)" :key="tag" :class="{risk:row.risk_flags.includes(tag)}">{{ tag }}</span>
+            </div>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="staged" label="同行超额" prop="peer_excess_5s_pp" width="93" sortable="custom">
+        <template #default="{row}">
+          <b :class="pctClass(row.peer_excess_5s_pp)">{{ pp(row.peer_excess_5s_pp) }}</b>
+          <small v-if="row.peer_wins_4w!=null" class="muted">跑赢 {{row.peer_wins_4w}}/4 段</small>
         </template>
       </el-table-column>
       <el-table-column v-if="!compact || activeMode!=='slow'" :label="activeMode==='hot' && live ? '现价':'收盘价'" :width="activeMode==='slow'?72:84" align="right">
         <template #default="{ row }">{{ row.price ? row.price.toFixed(2) : '—' }}</template>
       </el-table-column>
-      <el-table-column v-if="showingSignals" label="5日涨跌" prop="return_5s" min-width="100" sortable="custom">
+      <el-table-column v-if="showingSignals || staged" label="5日涨跌" prop="return_5s" width="92" sortable="custom">
         <template #default="{row}"><b :class="pctClass(row.return_5s)">{{ signed(row.return_5s) }}</b></template>
       </el-table-column>
       <el-table-column v-if="showingSignals" label="5日异常度" prop="residual_z" min-width="114" sortable="custom">
@@ -737,6 +865,9 @@ function handleSortChange(payload: any) {
           </span>
         </template>
       </el-table-column>
+      <el-table-column v-if="staged" label="抗跌表现" prop="defense_pp" width="94" sortable="custom">
+        <template #default="{row}">{{ pp(row.defense_pp) }}</template>
+      </el-table-column>
       <template v-if="showingSignals">
         <el-table-column label="距高点" prop="high_gap_pct" min-width="98" sortable="custom">
           <template #default="{row}">{{ signed(row.high_gap_pct) }}</template>
@@ -749,7 +880,7 @@ function handleSortChange(payload: any) {
         </el-table-column>
       </template>
       <template v-else>
-      <el-table-column v-if="activeMode==='slow' && currentCache?.jumpCount!=null" label="去最大日" prop="ex_best_pct" width="92" sortable="custom">
+      <el-table-column v-if="activeMode==='slow' && currentCache?.jumpCount!=null && (!staged || extraMetrics || profile==='jump')" label="去最大日" prop="ex_best_pct" width="92" sortable="custom">
         <template #default="{row}">
           <span :class="pctClass(row.ex_best_pct)">{{ signed(row.ex_best_pct) }}</span>
           <small v-if="row.best_day_pct!=null" class="muted">单日 {{ signed(row.best_day_pct) }}</small>
@@ -766,6 +897,7 @@ function handleSortChange(payload: any) {
       <el-table-column v-if="activeMode==='slow'" label="40日回撤" width="90" prop="dd" sortable="custom">
         <template #default="{row}">{{row.dd!=null ? (row.dd*100).toFixed(1)+'%' : '—'}}</template>
       </el-table-column>
+      <template v-if="!staged || extraMetrics">
       <el-table-column prop="score" label="评分" :width="activeMode==='slow'?62:78" sortable="custom">
         <template #default="{row}"><b>{{ row.score.toFixed(1) }}</b></template>
       </el-table-column>
@@ -787,11 +919,12 @@ function handleSortChange(payload: any) {
           <el-tooltip v-if="chipItems(row).length" :content="chipItems(row).map(x=>(x.tooltip||x.label)+' '+(x.asof||'')).join(' · ')" placement="top">
             <div class="chip-wrap"><span v-for="item in visibleChipItems(row)" :key="item.label" class="capital-chip" :class="chipClass(item)">{{ item.label }} {{item.value}}</span></div>
           </el-tooltip>
-          <small class="muted" v-if="activeMode==='slow'">{{row.inst_used?'持仓已计分':'持仓未计分'}}</small>
+          <small class="muted" v-if="activeMode==='slow'">{{staged ? (chipItems(row).length?'仅作参考':'暂无核验') : row.inst_used?'持仓已计分':'持仓未计分'}}</small>
           <small v-else-if="!chipItems(row).length" class="muted">暂无核验</small>
         </template>
       </el-table-column>
       <el-table-column v-if="activeMode==='hot' && live" label="价格日期" width="110" prop="price_date"/>
+      </template>
       </template>
     </el-table>
 
@@ -808,8 +941,34 @@ function handleSortChange(payload: any) {
 
     </template>
     <el-drawer v-model="narrativeVisible" :title="`${narrativeRow?.name || narrativeRow?.symbol || '公司'} · 公司脉络`" size="min(520px, 100vw)">
+      <section v-if="narrativeTrend?.stage" class="trend-detail">
+        <p v-if="narrativeTrend.coverage==='price_only'">近期精选已离榜，仅核对了连续 25 个交易日的收盘价。</p>
+        <h3>{{ narrativeTrend.stage }} <span>{{ changeLabelFor(narrativeTrend) }}</span></h3>
+        <p v-if="narrativeTrend.risk_flags.length" class="risk">风险提示　{{ narrativeTrend.risk_flags.join(' · ') }}</p>
+        <p v-for="reason in narrativeTrend.reasons" :key="reason">{{ reason }}</p>
+        <p v-if="narrativeTrend.return_20s_pct != null && narrativeTrend.prior_39s_pct != null">
+          前 39 交易日 {{ signed(narrativeTrend.prior_39s_pct) }} · 近 20 交易日 {{ signed(narrativeTrend.return_20s_pct) }}
+        </p>
+        <p v-if="narrativeTrend.peer_excess_5s_pp != null">
+          近 5 交易日相对同行 {{ pp(narrativeTrend.peer_excess_5s_pp) }}<span v-if="narrativeTrend.peer_wins_4w != null"> · 近 4 段跑赢 {{ narrativeTrend.peer_wins_4w }} 段</span>
+        </p>
+        <p v-if="narrativeTrend.defense_pp != null">近 20 交易日中，同池下跌时日均超额 {{ pp(narrativeTrend.defense_pp) }}<span v-if="narrativeTrend.defense_days"> · {{ narrativeTrend.defense_days }} 个下跌日</span></p>
+        <p v-if="narrativeTrend.turnover_ratio_basis && narrativeTrend.volume_ratio != null">
+          近 20 个交易日成交额中位数为前 20 日的 {{ narrativeTrend.volume_ratio.toFixed(2) }} 倍{{ narrativeTrend.turnover_ratio_basis === 'price_volume_proxy' ? '（按收盘价和成交股数估算）' : '' }}
+        </p>
+        <template v-if="narrativeTrend.long_context">
+          <h3>复权走势 <span>仅作背景</span></h3>
+          <div class="long-metrics">
+            <span v-if="narrativeTrend.long_context.return_120s_pct != null">120 交易日 {{ signed(narrativeTrend.long_context.return_120s_pct) }}</span>
+            <span v-if="narrativeTrend.long_context.return_250s_pct != null">250 交易日 {{ signed(narrativeTrend.long_context.return_250s_pct) }}</span>
+            <span v-if="narrativeTrend.long_context.high_gap_250s_pct != null">距 250 日高点 {{ signed(narrativeTrend.long_context.high_gap_250s_pct) }}</span>
+          </div>
+          <p v-if="narrativeTrend.long_context.risk_flags?.length" class="risk">{{ narrativeTrend.long_context.risk_flags.join(' · ') }}</p>
+          <small>{{ narrativeTrend.long_context.source }}<span v-if="narrativeTrend.long_context.checked_at"> · 核验于 {{ formatDate(narrativeTrend.long_context.checked_at) }}</span></small>
+        </template>
+      </section>
       <div v-loading="narrativeLoading" class="narrative-panel">
-        <p class="narrative-note">公司资料与行情榜分开更新；行业可能为规则推断。以下不是投资建议，也不把涨幅当作新闻催化。</p>
+        <p class="narrative-note">公司资料与行情榜分开更新。行业可能由规则推断，价格变化的原因需查证。</p>
         <p v-if="narrativeError" class="narrative-error">{{ narrativeError }}</p>
         <template v-if="narrative && narrative.available">
           <div class="narrative-meta">
@@ -1092,6 +1251,19 @@ function handleSortChange(payload: any) {
 .signals{font:inherit;font-size:13px;padding:6px 8px;border-radius:var(--radius);color:var(--accent);background:white;border:1px solid var(--border);cursor:pointer}
 .signals.chosen{background:var(--bg-hover);border-color:var(--accent)}
 .signal-tag{display:inline-block;font-size:11px;border-radius:4px;padding:1px 5px;margin:2px 4px 0 0;color:var(--accent);background:var(--bg-hover)}
+.sub-tags,.scan-shortcuts,.long-metrics{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+.sub-tags{font-size:12px;color:var(--text-secondary)}
+.slow-board b + .signal-tag{margin:0 0 0 4px}
+.scan-shortcuts{font-size:12px;color:var(--text-secondary);margin:6px 0;gap:4px 12px}
+.scan-shortcuts button{font-size:inherit;color:var(--accent);padding:4px 6px;border-radius:4px}
+.scan-shortcuts button.risk{color:#975620}
+.scan-shortcuts button:disabled{color:var(--text-secondary);cursor:default}
+.scan-shortcuts button[aria-pressed=true]{background:var(--bg-hover);box-shadow:inset 0 0 0 1px var(--border)}
+.scan-shortcuts .more{margin-left:auto}
+.trend-detail{background:var(--bg-hover);border-radius:var(--radius);padding:10px 12px;margin-bottom:12px;font-size:13px;line-height:1.7}
+.trend-detail h3{font-size:14px;margin:0 0 4px}
+.trend-detail p + h3{margin-top:8px}
+.trend-detail h3 span,.trend-detail small{font-size:12px;font-weight:400;color:var(--text-secondary)}
 .trend-view .mode-btn.active{color:white;background:var(--accent)}
 .trend-view .refresh-btn{margin-left:auto}
 .trend-view :deep(.el-table .cell){line-height:1.5}
@@ -1103,6 +1275,9 @@ function handleSortChange(payload: any) {
 .foot,.venue{flex-wrap:wrap;gap:2px}
 }
 @media(max-width:620px){
+.scan-shortcuts{gap:4px}
+.scan-shortcuts button{padding:4px}
+.sub-tags{font-size:11px;gap:1px 5px}
 .toolbar{gap:8px;margin-bottom:12px}
 .mode-group{width:100%}
 .mode-btn{white-space:nowrap;flex:1;padding:6px 2px}

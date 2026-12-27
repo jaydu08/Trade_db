@@ -60,6 +60,13 @@ def _publish(folder,m,end,book):
 
 
 def _proofs(folder,m,end,existing):
+    prev=forward_book.frozen_session(folder,m,end,'slow-6')
+    if prev is not None:
+        if existing.get('version')=='slow-6' and forward_book.publication(prev)[0]!=existing:
+            raise ValueError('slow-6 display differs from publication')
+        return {r['symbol']:r.get('institution_evidence') for r in prev['candidates']}
+    if existing.get('version')=='slow-6' and existing.get('session_date')==str(end):
+        raise ValueError('missing original slow-6 book')
     prior=forward_book.frozen_session(folder,m,end,'slow-5')
     if prior is None:
         if existing.get('version')=='slow-5' and existing.get('session_date')==str(end):
@@ -76,7 +83,7 @@ def _proofs(folder,m,end,existing):
 
 def _carry_display(board,existing):
     """Retain disclosed holdings chips after scoring. Never feed them back into rank."""
-    if (existing.get('version')!='slow-5' or existing.get('market')!=board['market']
+    if (existing.get('version') not in ('slow-5','slow-6') or existing.get('market')!=board['market']
             or existing.get('session_date')!=board['session_date']):
         return
     groups=('items','jump','swing')
@@ -123,7 +130,7 @@ def supplement_amounts(root,m,end):
     print(m,end,'cash turnover',result,'fallback',extra,flush=True)
 
 
-def update(folder,m):
+def update(folder,m,*,online=False):
     path=folder/f'{m}.json'
     end=endpoint(m,datetime.now(BJT))
     if m=='US':
@@ -203,7 +210,10 @@ def update(folder,m):
         except Exception:
             found={}
         return {symbol:carry.get(symbol) or found.get(symbol) or {} for symbol in batch}
+    from modules.monitor import trend_follow
+    data['follow']=[r['symbol'] for r in data['rows']]
     board=rank(data,lookup,capture,frozen_proofs=proofs)
+    trend_follow.attach(ROOT,data,end,board,online=online)
     if proofs is not None:
         _carry_display(board,existing)
     if endpoint(m,datetime.now(BJT))!=end:
@@ -232,7 +242,7 @@ if __name__=='__main__':
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         for market in TIERS:
             try:
-                update(folder,market)
+                update(folder,market,online=True)
             except Exception:
                 traceback.print_exc()
                 failed=True

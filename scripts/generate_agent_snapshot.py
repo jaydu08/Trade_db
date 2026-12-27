@@ -1008,7 +1008,7 @@ def build_snapshot(root, crypto_db, now):
             continue
         board = read_json(root / 'data/tg_daily_boards' /
                           f"{market['market']}_{market.get('archive_date')}.json", {})
-        for item in (board.get('items') or [])[:10] if isinstance(board, dict) else []:
+        for item in (board.get('items') or [])[:12] if isinstance(board, dict) else []:
             if not isinstance(item, dict):
                 continue
             trend_selected.append(dict(market=market['market'], symbol=item.get('symbol'),
@@ -1016,6 +1016,10 @@ def build_snapshot(root, crypto_db, now):
                                        trend_score=number(item.get('trend_score')),
                                        selection_source='TG daily selected board',
                                        session_date=market['session_date']))
+            if item.get('strategy_version')=='daily-7':
+                trend_selected[-1].update({k:item.get(k) for k in (
+                    'strategy_version','peer_sector','peer_count','peer_excess_pp','peer_missing_reason',
+                    'relative_strength_pct','relative_strength_basis')})
     crypto, crypto_health, crypto_limits = crypto_snapshot(crypto_db, now)
     macro, crypto_activity, macro_health = macro_snapshot(root, now)
     limitations.extend(crypto_limits)

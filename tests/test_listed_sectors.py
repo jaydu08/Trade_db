@@ -43,4 +43,19 @@ T,T,Communication,Equity,NYSE,USD
             sectors[symbol]=('工业' if i<5 else '信息技术','fixture',str(end))
         board=close_board(None,'US',end,7,100,(panel,defaultdict(set),{},{},sectors,{},Counter(),{}))
         self.assertEqual(board['meta']['US']['sector_leaders'],[dict(name='工业',count=5,up=3,median_pct=2)])
-        self.assertEqual(board['markets']['US'][0]['sector_excess_pp'],8)
+        self.assertIsNone(board['markets']['US'][0]['sector_excess_pp'])
+        self.assertEqual(board['markets']['US'][0]['peer_count'],4)
+
+    def test_return_benchmark_and_peer_ties(self):
+        from modules.monitor.market_board import peer_stats
+        self.assertEqual(peer_stats([-2,0,0,0,3,10],0),(0,40))
+        self.assertEqual(peer_stats([-2,-1,0,1,2,3],3),(0,100))
+        end=date(2026,12,24)
+        base=date(2026,12,17)
+        panel={s:{base:(100,1,2,'data'),end:(110-i,10000*i+1,2,'data')} for i,s in enumerate('ABCDEFGHIJ')}
+        groups={s:('工业','fixture',str(end)) for s in panel}
+        seed=defaultdict(set)
+        seed['B']={date(2026,12,n) for n in (18,21,22,23)}
+        board=close_board(None,'US',end,7,100,(panel,seed,{},{},groups,{},Counter(),{}))
+        top=board['markets']['US'][0]
+        self.assertEqual((top['symbol'],top['trend_score'],top['sector_excess_pp']),('A',95,5))

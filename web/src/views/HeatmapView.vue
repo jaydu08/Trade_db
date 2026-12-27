@@ -18,6 +18,12 @@ interface HeatmapItem {
   signal_strength?: number
   days_on_list?: number
   price_date?: string
+  relative_strength_pct?: number | null
+  relative_strength_basis?: string
+  peer_excess_pp?: number | null
+  peer_sector?: string
+  peer_count?: number
+  strategy_version?: string
 }
 
 const markets = ["CN", "HK", "US"]
@@ -37,6 +43,8 @@ const message = ref('')
 let comparisonRequestId=0
 const tradingDays = ref<string[]>([])
 const items = ref<HeatmapItem[]>([])
+const peerRanked = computed(() => items.value.some(i => i.strategy_version === 'daily-7'))
+const hasRelative = computed(() => peerRanked.value || items.value.some(i => i.peer_excess_pp != null))
 const boardSource = ref('')
 const trendItems = ref<HeatmapItem[]>([])
 const trendDays = ref(1)
@@ -163,6 +171,23 @@ function formatPct(v: number) {
   return `${v > 0 ? "+" : ""}${Number(v).toFixed(2)}%`
 }
 
+function excess(value?: number | null) {
+  if (value == null || !Number.isFinite(value)) return '—'
+  return (value > 0 ? '+' : '') + value.toFixed(1) + 'pp'
+}
+
+function comparisons(row: HeatmapItem) {
+  const market = row.relative_strength_pct != null
+    ? '相对' + (row.relative_strength_basis || '市场基准') + ' ' + excess(row.relative_strength_pct)
+    : '基准暂无可比数据'
+  const industry = row.peer_excess_pp != null
+    ? '相对' + (row.peer_sector || '同行') + (row.peer_count ? '其他 ' + row.peer_count + ' 只' : '') + ' ' + excess(row.peer_excess_pp)
+    : '同行暂无可比数据'
+  return market + ' · ' + industry + '。pp 表示百分点。'
+}
+
+const benchmark = computed(() => items.value.find(row => row.relative_strength_basis)?.relative_strength_basis || '当日基准')
+
 function formatDate(v?: string) {
   return v ? String(v).slice(0, 10) : "-"
 }
@@ -217,7 +242,7 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
       />
       <input v-model="selectedMonth" type="month" aria-label="选择日榜月份" @change="fetchTradingDays(selectedMonth)" />
       <span v-if="message">{{message}}</span>
-      <span v-else-if="boardSource" class="board-hint">{{ boardSource === 'tg_selected_snapshot' ? '分层精选：与 TG 同一次选股快照' : '历史旧榜单：旧 Heatmap 选股快照，未必与当日 TG 完全一致' }} · 可按月份与日期回看</span>
+      <span v-else-if="boardSource" class="board-hint">{{ boardSource === 'tg_selected_snapshot' ? '与 TG 共用选股快照' : '历史 Heatmap 选股快照，未必与当日 TG 一致' }} · 可按日期回看</span>
       <button v-if="boardSource && boardSource !== 'tg_selected_snapshot'" class="compare-toggle" @click="showComparison = !showComparison">{{ showComparison ? '收起算法对照' : '查看分层算法对照' }}</button>
       <div v-if="showComparison" class="days-group">
         <span class="days-label">Trend窗口</span>
@@ -241,6 +266,10 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
           <span class="count-pill">{{ items.length }}只</span>
         </div>
 
+        <details v-if="peerRanked" class="daily-rules">
+          <summary>按市值分层 · 相对同行和{{ benchmark }}的表现</summary>
+          <p>超额按涨跌幅相减，单位为百分点（pp）。每只股票至少有 5 只其他同行可比，才合并计算相对同行中位数和基准的超额。同行不足时仅看基准，缺基准时以自身涨幅替代基准超额。</p>
+        </details>
         <el-table :empty-text="message || '暂无当日精选'" :data="items" v-loading="loading" size="small" class="compact-table">
           <el-table-column v-if="!compact" prop="rank" label="#" width="42" align="center" />
           <el-table-column :label="compact ? '标的 / 资料' : '标的'" :min-width="compact ? 115 : 138" show-overflow-tooltip>
@@ -266,6 +295,14 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
           <el-table-column label="涨幅" width="78" align="right">
             <template #default="{ row }">
               <span :class="pctClass(row.change_pct)">{{ formatPct(row.change_pct) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column v-if="hasRelative" label="同行 / 基准超额" width="122" align="right">
+            <template #default="{ row }">
+              <div class="metric-stack" :title="comparisons(row)">
+                <span :class="row.peer_excess_pp == null ? '' : pctClass(row.peer_excess_pp)">{{ excess(row.peer_excess_pp) }}</span>
+                <span>{{ excess(row.relative_strength_pct) }}</span>
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="成交/市值" width="122" align="right">
@@ -374,6 +411,8 @@ watch(showComparison, (visible) => { if (visible) fetchTrendPush() })
 }
 .compare-grid.single-board { grid-template-columns: minmax(0, 1fr); }
 .board-hint { color: var(--text-secondary); font-size: 12px; }
+.daily-rules { color: var(--text-secondary); font-size: 12px; margin-bottom: 10px; line-height: 1.65; }
+.daily-rules summary { cursor: pointer; }
 .toolbar input[type="month"]{border:1px solid var(--border);border-radius:6px;padding:5px 7px;background:white;font:inherit;font-size:12px;color:var(--text)}
 .compare-toggle, .profile-link { color: var(--el-color-primary); cursor: pointer; font-size: 12px; }
 .panel-card {

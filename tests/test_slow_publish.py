@@ -143,7 +143,7 @@ class SlowPublish(unittest.TestCase):
         self.assertEqual(shown['capital_signal_score'],3)
         self.assertEqual(shown['capital_signal_coverage'],dict(status='partial'))
         self.assertEqual(shown['inst_label'],'原标签')
-        self.assertTrue(shown['inst_used'])
+        self.assertFalse(shown['inst_used'])  # v7 retains dated proof without ranking it.
         self.assertNotIn('SECRET',json.dumps(doc))
         self.assertEqual(self.old.read_bytes(),original)
         self.gather.assert_not_called()

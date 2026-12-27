@@ -80,7 +80,8 @@ def _infer_group(text: str) -> str:
 def _normalize_symbol(symbol: str, market: str) -> str:
     s = str(symbol or "").strip().upper()
     if market == "US" and "." in s:
-        return s.split(".")[-1].strip()
+        from modules.market_sessions import us_ticker
+        return us_ticker(s)
     return s
 
 
@@ -90,8 +91,8 @@ def _candidate_symbols(symbol: str, market: str) -> List[str]:
         return []
     cands = [raw]
     if market == "US":
-        if "." in raw:
-            cands.append(raw.split(".")[-1].strip())
+        if _normalize_symbol(raw,market)!=raw:
+            cands.append(_normalize_symbol(raw,market))
         else:
             cands.append(f"105.{raw}")
     out = []
@@ -110,7 +111,7 @@ def _finnhub_candidates(symbol: str, market: str) -> List[str]:
 
     out: List[str] = []
     if market == "US":
-        out.append(s.split(".")[-1] if "." in s else s)
+        out.append(_normalize_symbol(s,market))
     elif market == "HK":
         raw = s.split(".", 1)[0] if s.endswith(".HK") else s
         digits = "".join(ch for ch in raw if ch.isdigit())

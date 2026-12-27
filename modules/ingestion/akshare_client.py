@@ -374,7 +374,11 @@ class AkShareClient:
                             "成交量": volume,
                             "开盘": open_price,
                             "最高": high_price,
-                            "换手率": turnover
+                            "换手率": turnover,
+                            "行情来源": "Sina",
+                            "行情时间": (f"{parts[30]} {parts[31]}" if market == "CN"
+                                     else f"{parts[17]} {parts[18]}" if market == "HK" and len(parts) >= 19
+                                     else parts[3] if market == "US" else "").replace("/", "-"),
                         })
                     except: continue
                     
@@ -392,6 +396,7 @@ class AkShareClient:
                     '成交量': quote['volume'], '开盘': quote['open'],
                     '最高': quote['high'], '换手率': quote['turnover_rate'],
                     '行情来源': quote['provider'], '行情时间': quote['timestamp'],
+                    '行情市值': quote.get('market_cap'),
                 })
             logger.warning('Stock quote fallback: market=%s primary=%s Tencent=%s missing=%s',
                            market, len(found), len(fallback), len(missing) - len(fallback))

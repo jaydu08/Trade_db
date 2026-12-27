@@ -7,9 +7,10 @@ import logging
 import math
 from statistics import median
 
-from modules.monitor.market_board import VENUES, close_board, load_panel, pct, period_base
+from modules.monitor.market_board import VENUES, close_board, load_panel, peer_stats, period_base
 from modules.monitor.sector_rotation import sector_rotation
 from modules.monitor.equity_signals import TAGS
+from modules.monitor.trend_stages import STAGE_FIELDS, LONG_FIELDS
 from modules.monitor.slow_trend import BJT, VERSION, canonical, endpoint, equity, shortlist
 
 ROOT_PATH = 'agent/v1/equity_context'
@@ -17,7 +18,9 @@ FOLDERS = {1:'history', 7:'weekly', 30:'monthly'}
 PERIODS = {1:'daily', 7:'weekly', 30:'monthly'}
 MAX_DETAIL = 600_000
 LOG = logging.getLogger(__name__)
-GUIDE = ('按市场查 rotation 同成分行业变化、signals 和 signal_history，结合 by_symbol 同行超额及 slow_trend 稳步、跳涨、高波动三组。'
+GUIDE = ('先看 focus_risks、变化和行业扩散，分清启动观察、确认、回调和重新走强。'
+         'change=unknown 不声称首次触发。核实催化和失效风险。财报与指引优先核对公司公告，区分管理层调整指引与分析师预期变化，缺少同口径前值时不推断盈利上修。cross_market_clues 仅提示多地同主题，不能推断因果。'
+         '按市场查 rotation 同成分行业变化、signals 和 signal_history，结合 by_symbol 同行超额及 slow_trend 稳步、跳涨、高波动三组。'
          '同行超额只是相对表现，不能单独归因为公司事件。行业、样本或起止日不齐时不要推断。')
 
 
@@ -66,9 +69,19 @@ def frozen(root, m, end, cutoff):
     return book,None
 
 
+def stage_fields(row):
+    result={k:row[k] for k in STAGE_FIELDS if k in row and k!='long_context'}
+    if row.get('long_context'):
+        info=row['long_context']
+        fields=LONG_FIELDS if info.get('quality')!='missing' else ('quality','missing_reason')
+        result['long_context']={k:info[k] for k in fields if k in info}
+    return result
+
+
 def public_slow(book):
     # Reconstruct explanatory fields from the exact frozen inputs. Never enrich again.
     rows={r['symbol']:r for r in shortlist(book['data'])}
+    visible={r['symbol']:r for k in ('items','jump','swing') for r in book.get('publication',{}).get(k,[])}
     groups={'steady':[], 'jump':[], 'swing':[]}
     seen=set()
     totals=dict.fromkeys(groups,0)
@@ -94,8 +107,11 @@ def public_slow(book):
             max_drawdown_40_sessions_pct=round(100*r['drawdown'],2),
             ex_best_pct=round(r['ex_best_pct'],2),best_day_pct=round(r['best_day_pct'],2),
             positive_weeks=r['positive_weeks'],legacy_rank=item.get('legacy_rank'),
-            institution_scored=bool(proof),
+            institution_scored=False,
             institution_asof=str(date.fromisoformat(proof['asof'])) if proof else None))
+        extra=stage_fields(visible.get(symbol,{}))
+        extra['risk_flags']=list(dict.fromkeys(flags+extra.get('risk_flags',[])))
+        groups[group][-1].update(extra)
     if book['data']['market']=='US':
         # Only describe inputs actually used in this version's first publication.
         source_rows={r['symbol']:r for r in book['data']['rows']}
@@ -173,21 +189,21 @@ def describe(rows, groups, waves, m, snapshot, end, base, days, slow, displayed,
         name=row.get('sector')
         ret=row['return_pct']
         peers=labels.get(name,[])
-        comparable=len(peers)>=5
+        peer_med,position=peer_stats(peers,ret)
+        comparable=peer_med is not None
         symbol=row['symbol']
         enriched[symbol]=dict(
             name=row['name'][:64],sector=name,sector_source=row.get('sector_source'),
             sector_asof=row.get('sector_asof'),close=row['price'],return_pct=ret,
-            market_excess_pp=round(ret-market_median,2),peer_count=len(peers) if name else None,
-            sector_excess_pp=round(ret-median(peers),2) if comparable else None,
-            sector_percentile=round(pct(peers,ret),1) if comparable else None,
+            market_excess_pp=round(ret-market_median,2),peer_count=len(peers)-1 if peers else None,
+            sector_excess_pp=round(ret-peer_med,2) if comparable else None,
+            sector_percentile=position,
             resonance=name in active if comparable else None,
             report_match=report_link(wanted.get(symbol),row),
             missing_reason=None if comparable else 'insufficient_peers' if name else 'unclassified')
-        position=enriched[symbol]['sector_percentile']
         clues=[]
         if comparable:
-            if position>=80 and ret>0 and median(peers)<0:
+            if position>=80 and ret>0 and peer_med<0:
                 clues.append('逆行业走强')
             if position>=80 and ret>0 and name in active:
                 clues.append('共振领涨')
@@ -249,8 +265,8 @@ def evaluation(root,m,end,cutoff):
                 'matched_members','match_eligible_members','non_overlapping_matched_control_pairs',
                 'non_overlapping_matched_control_excess_pp','control_priced','control_gaps','suspect_price_paths',
                 'control_suspect_price_paths','gaps') if k in stats}
-                for g,stats in row['groups'].items() if g in ('steady','jump','swing','reference')
-                or g in {'tag:'+t for t in TAGS}}
+                for g,stats in row['groups'].items() if g in ('steady','jump','swing','reference','momentum_20s')
+                or g in {prefix+t for t in TAGS for prefix in ('tag:','onset:')}}
             observations.append(result)
         return dict(asof=doc['generated_at'],windows=observations)
     except (ValueError,TypeError,OSError,KeyError,AttributeError):
@@ -281,8 +297,8 @@ def market_context(root,snapshot,m,days,now):
     signals=[]
     for hit in book['data'].get('signals',[]):
         fields=('symbol','name','price','sector','return_20d','return_60d','return_5s',
-                'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z')
-        signals.append(dict({k:hit.get(k) for k in fields},tags=[t for t in hit['tags'] if t in TAGS]))
+                'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z','coverage')
+        signals.append(dict({k:hit.get(k) for k in fields},tags=[t for t in hit['tags'] if t in TAGS],**stage_fields(hit)))
     add_labels(signals,inputs[4])
     history=book['data'].get('tracking',{})
     previous={}
@@ -290,15 +306,48 @@ def market_context(root,snapshot,m,days,now):
         if r['last_signal_date']>=str(end):
             continue
         previous[sym]={k:r[k] for k in ('last_signal_date','last_tags','signal_sessions','since_last_signal_pct')}
-    detail.update(rotation=rotation,signals=signals,forward_evaluation=evaluation(root,m,end,now),signal_history=dict(
+    focus={}
+    for item in (snapshot.get('research_focus') or {}).get('items',[]):
+        if item.get('market')!=m or not item.get('symbol'):
+            continue
+        s=canonical(item['symbol'],m)
+        info=book['data'].get('follow_results',{}).get(s,{})
+        focus[s]=dict(stage_fields(info),coverage=info.get('coverage','missing'),source=info.get('source'),
+                      missing_reason=info.get('missing_reason') if info else 'not_tracked_at_freeze')
+    themes=book.get('publication',{}).get('themes',[])
+    counts=book.get('publication',{}).get('counts',{})
+    detail.update(themes_5s=themes,focus_risks=focus,
+                  prior_leaders={k:counts.get(k) for k in ('tracked_count','tracked_missing','cached_reserve')},rotation=rotation,signals=signals,forward_evaluation=evaluation(root,m,end,now),signal_history=dict(
         prior_sessions=history.get('prior_sessions',[]),lookback_sessions=history.get('lookback_sessions',20),
         missing_reason=history.get('missing_reason'),by_symbol=previous))
-    partial=detail['peer_comparable']<meta['counts']['valid']
+    issues=[]
+    if detail['peer_comparable']<meta['counts']['valid']:
+        issues.append('some_industries_missing_or_below_minimum')
+    if counts.get('tracked_missing'):
+        issues.append('prior_leaders_incomplete')
+    if any(x['coverage']!='full' for x in focus.values()):
+        issues.append('focus_coverage_incomplete')
+    partial=bool(issues)
     return dict(market=m,session_date=str(end),baseline_date=str(base),stale=False,
                 quality='partial' if partial else 'ok',
-                missing_reason='some_industries_missing_or_below_minimum' if partial else None,
+                missing_reason=','.join(issues) or None,
                 valid=meta['counts']['valid'],classified=meta['sector_coverage'],
                 market_median_pct=meta['median_pct'],slow_trend=slow,**detail)
+
+
+def cross_market(markets):
+    # Company description matches are only discovery leads. Each listing keeps its own date.
+    matches=defaultdict(lambda:defaultdict(set))
+    for m,market in markets.items():
+        for s,r in (market.get('by_symbol') or {}).items():
+            if (r.get('return_pct') or 0)<=0 or (r.get('sector_excess_pp') or 0)<=0:
+                continue
+            context=r.get('business_context') or {}
+            for tag in (context.get('profile_hints') or []):
+                matches[tag][m].add(s)
+    return [dict(theme=tag,source='profile_hints',listings={m:dict(session_date=markets[m]['session_date'],
+                 symbols=sorted(syms)[:5]) for m,syms in hits.items()})
+            for tag,hits in sorted(matches.items()) if len(hits)>1]
 
 
 def build(root,snapshot,days,*,preview=False):
@@ -317,7 +366,7 @@ def build(root,snapshot,days,*,preview=False):
             markets[m]=missing(m,end,period_base(m,end,days),'invalid_or_unavailable_inputs')
     states={r['quality'] for r in markets.values()}
     quality=next(iter(states)) if len(states)==1 else 'partial'
-    return dict(schema_version='1.1',snapshot_id='equity-'+snapshot['snapshot_id'],
+    return dict(schema_version='1.2',cross_market_clues=cross_market(markets),snapshot_id='equity-'+snapshot['snapshot_id'],
                 parent_snapshot_id=None if preview else snapshot['snapshot_id'],
                 generated_at=snapshot['generated_at'],archive_date=snapshot['archive_date'],
                 run_kind='standalone_preview' if preview else snapshot.get('run_kind','scheduled'),
@@ -328,21 +377,25 @@ def build(root,snapshot,days,*,preview=False):
                     source='Trade_db dated ledger and versioned Tencent daily close panel; CN local industries, HK/US iShares holdings, mapped Eastmoney and Yahoo equity sectors. US missing historical closes only: Tencent or Yahoo daily USD, same ticker and at least 3 matching closes including latest at ingestion. A/H cash turnover from the existing panel, BaoStock, HKEX and unadjusted Eastmoney daily bars.',
                     price_basis='price change only; adjustment not unified. No dividend reinvestment.',
                     sector_resonance='n>=5, up>n/2 and median return > max(0,market median). UI shows first 3.',
-                    peer_includes_self=True,sector_excess_pp='stock return minus full sector median in percentage points',
-                    sector_percentile='within-sector midrank 0..100, including flat and negative returns',
-                    slow_trend='Latest frozen UI groups, max 10 each. 20/60 calendar days regardless of report period. MA and drawdown use trading sessions. reported_20=20 session median cash amount. reported_40=ratio of two complete 20-session medians. price_volume_proxy=close times share volume throughout that comparison.',
+                    peer_includes_self=False,sector_excess_pp='stock return minus median of at least five other stocks in its sector, percentage points',
+                    sector_percentile='midrank among other peers 0..100, including flat and negative returns',
+                    slow_trend='Latest frozen UI groups, max 10 each. 39+20 disjoint trading sessions for strength. 20/60 calendar days for displayed returns regardless of report period. MA and drawdown use trading sessions. reported_20=20 session median cash amount. reported_40=ratio of two complete 20-session medians. price_volume_proxy=close times share volume throughout that comparison.',
                     us_turnover='USD vendor notional, not audited consolidated turnover. Tencent regular closes first, Sina only on missing historical sessions with independently checked volume and prices. Slow 40-session observations may combine vendors. Never infer cash flow from traded value.',
                     rotation='Adjacent windows, same members frozen at cutoff. Require >=5 peers, >=60% overlap. Partial coverage is not full-market breadth.',
                     relative_patterns='Up and peer P80+ against falling or resonating sector. Down and P20- in resonating sector. Defensive if loss no more than half a falling pool median. Up to five per pattern.',
-                    forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=legacy steady. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified. Matched spread uses only complete same-sector control pairs fixed at signal time (cap within 2x, same-day cash within 3x), gross percentage points. Non-overlapping windows scheduled before observing exits.',
+                    forward_evaluation='5/20/60 trading sessions from next close. Gross price returns. Reference=same-pool slow-6 steady. momentum_20s=raw 20-session leaders. onset=verified new tag absent in previous five observed sessions. Same pool=all new eligible. Net scenarios deduct 0/20/50 bps. Null if unobserved. Overlapping cohorts unless specified. Matched spread uses only complete same-sector control pairs fixed at signal time (cap within 2x, same-day cash within 3x), gross percentage points. Non-overlapping windows scheduled before observing exits.',
                     evidence='Supplementary iShares classifications use holdings dates. Mapped vendor industries use the matched quote session, not issuer release dates. Missing or ambiguous labels stay null. Supplemental labels never rescore an existing frozen ranking. Amount sources count both endpoints of each pair.',
                     breadth='amount_share_pct compares end sessions only across classified names with both reported amounts. Not full-window turnover. high20_breakouts uses 21 complete closes. Missing coverage is null.',
                     signals='Independent slow universe. 5s=5 completed sessions; volume_ratio=median share volume last 5 / prior 20 sessions; rank change vs previous 5 sessions. Breakout and pullback are research leads.',
                     residual_z='54 previous log returns: OLS on market and industry medians excluding self. Last 5 residuals / (sqrt(5)*daily residual sigma). No causal inference. Null if insufficient or collinear.',
-                    signal_history='Past observed tags within last 20 completed sessions for still-covered names. Price change since latest signal close, no claim of tradable performance. No prior observations means unknown.',
+                    signal_history='Past observed tags within last 20 completed sessions for still-covered names. Price change since latest signal close, no claim of tradable performance. No prior observations means unknown. Price-only alerts outside ranks require 25 verified closes. Unobserved turnover and peer tests stay null.',
                     business_context='Dated labels and public filings. Profile hints are keyword matches from historical descriptions, not verified sectors or current catalysts.',
                     path='Jump if ex_best_pct (20 calendar day compounded return without largest daily gain) < half full return, swing takes priority. positive_weeks counts 4 disjoint five-session blocks.',
-                    industry_percentile='slow signal only: mean of 20d and 60d peer percentiles, not the report window',
+                    industry_percentile='slow-7 compares first 39 and last 20 disjoint session returns against >=5 other peers. Displayed 20d/60d are calendar returns.',
+                    stages='Fixed latest session regardless of report period. peer_wins_4w counts 4 disjoint 5-session blocks above other peers. defense_pp is average excess on >=4 falling market-median sessions out of 20. Unknown = no consecutive comparison.',
+                    themes_5s='Same pool and sectors, recent vs preceding five sessions. Breadth rises by >=20pp into resonance for expansion. Weakness after resonance with breadth down >=20pp or negative excess = fading.',
+                    long_context='Separately verified adjusted 120/250 trading sessions, background only. Not used for ranking.',
+                    cross_market_clues='Positive return and positive sector excess among disclosed names in at least two markets sharing a profile hint. May include multiple listings of one issuer. Not confirmation or fund flows.',
                     by_symbol='UI rising top 100, matched report & focus symbols, displayed slow groups and signed peer extremes. Null does not imply zero.',
                     join='market + canonical listed symbol + session. Only report_match=aligned may describe the parent return. Other rows are independent close comparisons.',
                     peer_extremes='sorted by excess, not absolute direction or causal alpha'),
@@ -359,7 +412,10 @@ def compact(market):
     if 'rotation' in market:
         summary['rotation']=[dict(name=r['name'],state=r['state']) for r in market['rotation']['groups']
                              if r['state'] not in ('样本不足','未共振')][:3]
+        summary['changes']=[dict(symbol=x['symbol'],tags=x['new_tags']) for x in market.get('signals',[]) if x.get('new_tags')][:3]
         summary['signal_counts']={tag:sum(tag in r['tags'] for r in market.get('signals',[])) for tag in TAGS}
+        if market.get('signals_total') is not None:
+            summary['signal_counts_scope']='truncated_sample'
     summary['peer_leaders']={s:market['by_symbol'][s]['sector_excess_pp'] for s in market['peer_leaders'][:3]}
     summary['peer_laggards']={s:market['by_symbol'][s]['sector_excess_pp'] for s in market['peer_laggards'][:3]}
     return summary
@@ -375,8 +431,8 @@ def _reference(detail,days):
 
 def bound_detail(detail):
     # Trim only optional enrichments in deterministic order. Never truncate parent-linked ranks.
-    omitted=[]
-    for opt in ('history_outside_report','extra_profiles','thin_rotation','history','business_context'):
+    omitted=list(detail.get('omitted_for_size',[]))
+    for opt in ('history_outside_report','extra_profiles','thin_rotation','signal_background','history','business_context','extended_stats','secondary_signals'):
         if len(encode(detail))<=MAX_DETAIL:
             return
         for v in detail['markets'].values():
@@ -393,12 +449,22 @@ def bound_detail(detail):
             if opt=='thin_rotation' and v.get('rotation'):
                 rot=v['rotation']
                 rot['groups']=[r for r in rot['groups'] if r['quality']=='ok']
+            if opt=='signal_background':
+                for hit in v.get('signals',[]):
+                    hit.pop('long_context',None)
+            if opt=='extended_stats':
+                for window in (v.get('forward_evaluation') or {}).get('windows',[]):
+                    window['groups']={k:r for k,r in window['groups'].items() if not k.startswith(('tag:','onset:'))}
+            if opt=='secondary_signals':
+                v.setdefault('signals_total',len(v.get('signals',[])))
+                v['signals']=v.get('signals',[])[:30]
             if opt=='history':
                 v.pop('signal_history',None)
             if opt=='business_context':
                 for row in by.values():
                     row.pop('business_context',None)
-        omitted.append(opt)
+        if opt not in omitted:
+            omitted.append(opt)
         detail['omitted_for_size']=omitted
     if len(encode(detail))>MAX_DETAIL:
         raise ValueError('equity context exceeds bounded size')
@@ -449,16 +515,25 @@ def pack(root,output,snapshot,days,limit):
     bound_detail(detail)
     summary={m:compact(v) for m,v in detail['markets'].items()}
     rich=dict(markets=summary,research_instructions=GUIDE,
-              peer_leader_unit='sector_excess_pp',slow_window='20/60 calendar days')
+              peer_leader_unit='sector_excess_pp',slow_window='39+20 disjoint sessions; 20/60 calendar returns shown')
     # Leave room for variation in weekly/monthly diagnostics. The 90% target
     # must never discard samples or force an otherwise valid archive to fail.
     target=limit*9//10
     best=None
     for parent,extras in _layouts(snapshot,days):
+        layout=rich
         raw,ref=_reference(dict(detail,**extras),days)
         if len(raw)>MAX_DETAIL:
-            continue
-        for priority,fields in enumerate((rich,dict(research_instructions=GUIDE),{})):
+            # A mandatory linked extension may fit once optional context is trimmed.
+            from copy import deepcopy
+            reduced=deepcopy(dict(detail,**extras))
+            try:
+                bound_detail(reduced)
+            except ValueError:
+                continue
+            raw,ref=_reference(reduced,days)
+            layout=dict(rich,markets={m:compact(v) for m,v in reduced['markets'].items()})
+        for priority,fields in enumerate((layout,dict(research_instructions=GUIDE),{})):
             data=encode(dict(parent,equity_context=dict(ref,**fields)))
             if len(data)<=limit:
                 score=(priority,len(data))

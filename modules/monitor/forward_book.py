@@ -10,6 +10,7 @@ from datetime import date, datetime, time, timedelta
 from statistics import fmean
 from zoneinfo import ZoneInfo
 
+from modules.monitor.trend_stages import STAGE_FIELDS
 from modules.ingestion.tencent_quote import fetch_quotes
 from modules.market_sessions import HK_HALF_DAYS, us_close_at
 from modules.monitor.slow_trend import BJT, VERSION, endpoint, trading
@@ -18,7 +19,7 @@ LOG = logging.getLogger(__name__)
 HORIZONS = (5, 20, 60)
 COST_BPS = (0, 20, 50)
 MAX_EXTRA = 300  # Tencent fetch_quotes batches 100 names, up to three simultaneous requests.
-SCHEMA = 6
+SCHEMA = 7
 CONTROL_GROUPS = ('steady', 'jump', 'swing')
 CONTROL_METHOD = 'same_sector_cap2_amount3_v1'
 SUSPECT = 'path:possible_corporate_action_or_bad_quote'
@@ -56,12 +57,12 @@ capital_signal_score inst_used trend_score catalyst_tags score_rank legacy_rank
 """.split()
 _PROOF_FIELDS = ('asof','key','delta','source')
 _SIGNAL_FIELDS = ('symbol','name','price','sector','return_20d','return_60d','return_5s',
-                  'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z','tags')
+                  'relative_rank_change_pp','volume_ratio','high_gap_pct','residual_z','tags','coverage')
 
 
 def _display_row(row):
     """Copy public display fields only, never an upstream provider payload."""
-    out = _pick(row, _BOARD_FIELDS)
+    out = _pick(row, [*_BOARD_FIELDS,*STAGE_FIELDS])
     out['capital_signal_items'] = [_pick(item, ('key','label','value','direction','score','source','asof',
         'tooltip','start_value','end_value','delta_abs','delta_pct','start_date','end_date','unit'))
         for item in row.get('capital_signal_items', [])]
@@ -97,9 +98,9 @@ def freeze(folder, data, board, candidates, *, publish=False):
         return
     clean = _pick(data, ('market', 'session_date', 'counts', 'sector_map', 'classifications',
                          'legacy', 'legacy_groups', 'signals', 'tracking', 'methods_revision', 'volume_schema',
-                         'control_universe'))
+                         'control_universe','simple_20s','v6_groups','observed','states','follow_results','public_follow'))
     clean['rows'] = [_pick(r, ('symbol', 'name', 'sector', 'sector_source', 'sector_asof',
-                               'cap', 'amount', 'amount_timestamp', 'prices', 'volume', 'cash_observed',
+                               'cap', 'amount', 'amount_timestamp','hkex_checked_at', 'prices', 'volume', 'cash_observed',
                                'cash_provider', 'cash_checked_at')) for r in data['rows']]
     fields = ('symbol', 'trend_score', 'score_rank', 'profile', 'components', 'flags',
               'institution_evidence', 'legacy_rank')
@@ -107,7 +108,7 @@ def freeze(folder, data, board, candidates, *, publish=False):
                 candidates=[_pick(r, fields) for r in candidates])
     if publish:
         check_display(book,board)
-        clean['signals'] = [_pick(row,_SIGNAL_FIELDS) for row in data['signals']]
+        clean['signals'] = [_pick(row,_SIGNAL_FIELDS+STAGE_FIELDS) for row in data['signals']]
         clean['counts'] = {k:v for k,v in data['counts'].items() if type(v) is int}
         for item in book['candidates']:
             if item.get('institution_evidence'):
@@ -116,6 +117,7 @@ def freeze(folder, data, board, candidates, *, publish=False):
                 item['components'] = _pick(item['components'],('strength','persistence','liquidity','stability'))
         book['publication'] = {key:[_display_row(row) for row in board[key]]
                                for key in ('items','jump','swing')}
+        book['publication']['themes'] = board.get('themes',[])
         book['publication']['counts'] = {k:v for k,v in board['counts'].items() if type(v) is int}
     # Commit matches with the signal. Never reconstruct controls for a historic frozen book.
     # Current ranking code supplies the exact post-feature pool. A present
@@ -176,9 +178,18 @@ def _groups(snapshot):
     for key, symbols in data.get('legacy_groups', {}).items():
         groups['legacy_' + key] = symbols[:10]
     groups['reference'] = groups.get('legacy_steady', groups['legacy'])
+    if 'v6_groups' in data:
+        for key,symbols in data['v6_groups'].items():
+            groups['v6_'+key]=symbols[:10]
+        groups['reference']=groups['v6_steady']
+    if data.get('simple_20s'):
+        groups['momentum_20s']=data['simple_20s']
     for r in data.get('signals', []):
         for tag in r['tags']:
             groups.setdefault('tag:' + tag, []).append(r['symbol'])
+            if (r.get('symbol') in data.get('observed',[]) and tag in r.get('new_tags',[]) and r['symbol'] in data.get('tracking',{}).get('complete_5s',[])
+                    and tag not in data.get('tracking',{}).get('cooldown',{}).get(r['symbol'],[])):
+                groups.setdefault('onset:'+tag,[]).append(r['symbol'])
     return {k: list(dict.fromkeys(v)) for k, v in groups.items()}
 
 
@@ -197,7 +208,7 @@ def _match_controls(rows, groups):
     """
     excluded = set(groups['same_pool'] + groups['legacy_pool'])
     for group, members in groups.items():
-        if group.startswith('tag:'):
+        if group.startswith(('tag:','v6_','onset:')):
             excluded.update(members)
     features = {}
     controls = defaultdict(list)
@@ -223,7 +234,7 @@ def _match_controls(rows, groups):
         choices[s] = sorted(options)
     output = {}
     for key, members in groups.items():
-        if key not in CONTROL_GROUPS and not key.startswith('tag:'):
+        if key not in CONTROL_GROUPS and not key.startswith(('tag:','onset:')):
             continue
         chosen = output[key] = {}
         used = set()
@@ -316,6 +327,9 @@ def _compact(book):
             gaps[s] = 'zero_volume' if row['volume'] and row['volume'][-1] == 0 else 'volume_missing'
         else:
             closes[s] = row['prices'][-1]
+    for hit in data.get('signals',[]):
+        if hit.get('coverage') in ('price_volume_only','price_only') and _positive(hit.get('price')):
+            closes.setdefault(hit['symbol'],hit['price'])
     record = dict(version=book['version'], generated_at=book['generated_at'], market=data['market'],
                   session_date=data['session_date'], groups=_groups(book), prices=closes, gaps=gaps)
     record.update(_pick(data, ('methods_revision', 'controls', 'control_method')))
@@ -430,9 +444,20 @@ def _track(folder, m, end, panel, days, now):
         except Exception:
             LOG.warning('Forward quote batch unavailable for %s', m, exc_info=True)
     timestamps = dict((prior or {}).get('extra_timestamps', {}))
+    official={}
+    if m=='HK' and found:
+        from modules.analysis.daily_peers import hkex_evidence
+        boundary=_close(m,end)-timedelta(minutes=10,seconds=1)
+        prices={s:q['price'] for s,q in found.items() if q.get('timestamp')==str(boundary.replace(tzinfo=None))
+                and q.get('symbol')==s and q.get('provider')=='Tencent' and q.get('price')}
+        if prices:
+            official=hkex_evidence(folder.parent.parent,end,prices,now,allow_fetch=False)
     for s in requested:
         q = found.get(s)
         reason = _quote_reason(q, s, m, end, now)
+        if reason=='not_session_close' and s in official and q.get('adjustment')=='unadjusted' and _positive(q.get('volume')):
+            reason=None
+            today.setdefault('hkex_verified',{})[s]=official[s][3]
         if reason:
             today['gaps'][s] = reason
         else:

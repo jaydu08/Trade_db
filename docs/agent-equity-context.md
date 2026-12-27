@@ -1,5 +1,9 @@
 # GPT 股票趋势数据接入
 
+当前明细为 1.2。选股、信号与对照见[股票策略第七版](stock-strategy-v7.md)。
+
+先看 `focus_risks` 的覆盖、`signals` 的 `new_tags` 和 `themes_5s`。没有可比前期时，`change=unknown`。跨市场同主题需核对业务与上市主体。周月报告中这些字段仍描述最近完成的收盘，不代表整周或整月都成立。
+
 从 `jaydu08/Trade_db` 的 `agent-data` 分支读取主文件。主文件的 `equity_context.markets` 提供快速摘要，完整数据在同一次提交的 `equity_context.path`。不要用不同日期的明细兜底。
 
 | 报告 | 主文件，从 agent/v1 起 | 对应明细，从 agent/v1 起 | 收益口径 |
@@ -19,9 +23,9 @@
 - `markets.CN`、`markets.HK`、`markets.US` 分别列出 `session_date`、`baseline_date`、有效样本数 `valid`、行业已知数 `classified`、有可比同行的数量 `peer_comparable`。实际覆盖范围是 Trend 候选池。收盘价未统一复权，不能解释为含分红的总收益。
 - `sector_resonance` 列出所有达标行业。至少 5 只同窗样本，过半上涨，组内中位数同时超过零和同市场样本中位数。网页及主摘要只展示前三。`sector_statistics` 同时保留未达标组及上涨、下跌家数。未分类股票仍参加市场中位数计算。
 - `by_symbol` 按规范化的上市证券代码索引，港股保留五位，美股只移除已验证的 105、106、107 前缀，保留类别股后缀。内容覆盖收盘上涨榜前 100、报告候选与关注清单中可匹配的股票、各组慢趋势展示标的和相对同行两端各最多 10 只。不会公开整个底层私有研究池。
-- `return_pct` 是该证券在本期窗口的价格涨跌幅。`sector_excess_pp` 是该涨跌幅减去行业中位数，单位为百分点。`sector_percentile` 为组内百分位，使用并列中位秩。比较样本包含个股自身、下跌股和平盘股。缺行业或不足 5 只则没有可用同行差值。`peer_leaders` 和 `peer_laggards` 分别按超额正、负两端取样，跑赢同行仍可能绝对下跌。
+- `return_pct` 是该证券在本期窗口的价格涨跌幅。`sector_excess_pp` 是该涨跌幅减去行业中位数，单位为百分点。`sector_percentile` 为组内百分位，使用并列中位秩。1.2 从比较样本中剔除个股自身，保留下跌股和平盘股。缺行业或剩余同行不足 5 只则没有可用同行差值。早期明细以 `methodology.peer_includes_self` 为准。`peer_leaders` 和 `peer_laggards` 分别按超额正、负两端取样，跑赢同行仍可能绝对下跌。
 - `report_match` 为 `aligned` 时可与主文件异动联合解读。发生行情差异时单独使用明细的收盘序列，不能把两套收益拼接。`null` 表示该证券没有对应的主榜涨跌记录。主文件原有 `relative_strength_pct` 仍然是相对市场的指标。
-- `slow_trend` 读取同交易日首次冻结的信号。`steady`、`jump`、`swing` 分别展示稳步组、跳涨组、高波动组，每组最多 10 只。`eligible` 是各组实际达标总数。20 日和 60 日收益按自然日，均线和回撤按交易日。`industry_percentile` 是慢趋势两个窗口的行业分位均值，与报告窗口的 `sector_percentile` 分开。`institution_scored` 只表示计分时有可用证据，不能理解为当日买入。
+- `slow_trend` 读取同交易日首次冻结的信号。`steady`、`jump`、`swing` 分别展示稳步组、跳涨组、高波动组，每组最多 10 只。`eligible` 是各组实际达标总数。20 日和 60 日收益按自然日，均线和回撤按交易日。`industry_percentile` 是慢趋势两个窗口的行业分位均值，与报告窗口的 `sector_percentile` 分开。第七版 `institution_scored` 为 false，持仓数据仅作背景。
 - 某市场缺少当期冻结记录或晚于截止时间时返回 `quality=missing` 和原因，不拿实时数据回填。覆盖不足时为 `partial`，请按可用字段分析。
 - 超过文件预算时优先保留正式排行和链接。主快照可能只保留部分排除样例，原本将列出的完整样例保存在明细的 `excluded_samples`。极端情况下原证券与 ETF 扩展会随同一次提交转入明细的 `market_extensions`，主文件留下 `detail_in`。主快照可省略摘要，仍按 `path` 进入明细。
 - `equity_context/preview/` 下文件是单独试读数据，`parent_snapshot_id` 为空。仅用于了解格式和当前窗口，不是任何已冻结报告的配套明细。

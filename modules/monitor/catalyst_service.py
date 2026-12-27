@@ -205,9 +205,8 @@ def _resolve_us(stocks: List[Dict]) -> None:
 
 def _extract_us_ticker(stock: Dict) -> str:
     sym = str(stock.get("symbol", "")).strip().upper()
-    if "." in sym:
-        return sym.split(".")[-1]
-    return sym
+    from modules.market_sessions import us_ticker
+    return us_ticker(sym)
 
 
 def _fetch_finviz_headlines(ticker: str, max_headlines: int = 5) -> str:

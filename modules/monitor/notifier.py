@@ -15,19 +15,19 @@ class Notifier:
     """
     
     @staticmethod
-    def send_telegram(chat_id: int, message: str, max_retries: int = 3):
+    def send_telegram(chat_id: int, message: str, max_retries: int = 3) -> bool:
         """
         Send a message to a specific chat_id using synchronous requests.
         Retries up to max_retries times with exponential backoff on failure.
         """
         if not chat_id:
             logger.warning("No chat_id provided for notification.")
-            return
+            return False
 
         token = os.getenv("TELEGRAM_BOT_TOKEN")
         if not token:
             logger.error("TELEGRAM_BOT_TOKEN not found in environment.")
-            return
+            return False
 
         url = f"https://api.telegram.org/bot{token}/sendMessage"
         markdown_payload = {
@@ -43,22 +43,22 @@ class Notifier:
         for attempt in range(max_retries):
             try:
                 resp = requests.post(url, json=markdown_payload, timeout=10)
-                if resp.status_code == 200:
+                if resp.status_code == 200 and resp.json().get("ok") is True:
                     logger.info(f"Notification sent to {chat_id} (attempt {attempt + 1})")
-                    return
+                    return True
                 # Markdown 语法错误时，降级为纯文本重发，避免整条告警丢失
                 if resp.status_code == 400 and "parse" in resp.text.lower():
                     fallback = requests.post(url, json=plain_payload, timeout=10)
-                    if fallback.status_code == 200:
+                    if fallback.status_code == 200 and fallback.json().get("ok") is True:
                         logger.info(f"Notification sent to {chat_id} in plain text fallback (attempt {attempt + 1})")
-                        return
+                        return True
                 else:
                     logger.warning(
                         f"Telegram API Error (attempt {attempt + 1}/{max_retries}): "
-                        f"{resp.status_code} - {resp.text}"
+                        f"status={resp.status_code}"
                     )
             except Exception as e:
-                logger.warning(f"Failed to send telegram message (attempt {attempt + 1}/{max_retries}): {e}")
+                logger.warning(f"Failed to send telegram message (attempt {attempt + 1}/{max_retries}): {type(e).__name__}")
             
             # Exponential backoff: 2s, 4s, 8s
             if attempt < max_retries - 1:
@@ -67,9 +67,10 @@ class Notifier:
                 time.sleep(wait)
         
         logger.error(f"Failed to send telegram message to {chat_id} after {max_retries} attempts.")
+        return False
 
     @staticmethod
-    def broadcast(message: str):
+    def broadcast(message: str) -> bool:
         """
         Send to all admin users or last active chat.
         """
@@ -83,7 +84,7 @@ class Notifier:
         
         if admin_id:
             try:
-                Notifier.send_telegram(int(admin_id), message)
+                return Notifier.send_telegram(int(admin_id), message)
             except ValueError:
                 logger.error(f"Invalid admin ID: {admin_id}")
         else:
@@ -91,11 +92,12 @@ class Notifier:
             try:
                 from interface.telegram_bot import LAST_CHAT_ID
                 if LAST_CHAT_ID:
-                    Notifier.send_telegram(LAST_CHAT_ID, message)
+                    return Notifier.send_telegram(LAST_CHAT_ID, message)
                 else:
                     logger.warning("No target found for broadcast.")
             except ImportError:
                 logger.warning("Could not import LAST_CHAT_ID")
+        return False
 
     @staticmethod
     def send_document(chat_id: int, file_path: str, caption: str = "", max_retries: int = 3):

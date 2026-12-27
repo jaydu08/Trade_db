@@ -12,6 +12,11 @@ interface RotationRow {
   excess_pp: number | null
   previous_excess_pp: number | null
   excess_change_pp: number | null
+  amount_share_pct?: number | null
+  amount_share_change_pp?: number | null
+  amount_count?: number
+  high20_count?: number
+  high20_breakouts?: number | null
 }
 export interface SectorRotation {
   session_date: string
@@ -34,6 +39,8 @@ const columns = [
   { key: 'median_pct', title: '中位涨幅' },
   { key: 'excess_pp', title: '相对同池' },
   { key: 'excess_change_pp', title: '超额变化' },
+  { key: 'amount_share_change_pp', title: '成交占比变化' },
+  { key: 'high20_breakouts', title: '20 日新高' },
   { key: 'count', title: '可比股数' },
 ] as const
 type SortKey = typeof columns[number]['key']
@@ -61,7 +68,7 @@ function toggleOrder(key: SortKey) {
     sortKey.value = key
   }
 }
-function format(n: number | null, suffix = '%', signed = true) {
+function format(n: number | null | undefined, suffix = '%', signed = true) {
   if (n == null || !Number.isFinite(n)) return '—'
   return (signed && n > 0 ? '+' : '') + n.toFixed(suffix === 'pp' ? 1 : signed ? 2 : 1) + suffix
 }
@@ -87,6 +94,7 @@ function direction(state: string) {
       <summary>如何看轮动？</summary>
       <p>比较相邻两段收盘收益，按当前行业分类，只用两期都有数据的同一批标的。上涨占比看有多少股票跟涨，相对同池看行业中位涨幅比同池中位涨幅高出多少。变化值按本期减前期计算，pp 表示百分点。</p>
       <p>过半上涨且行业中位涨幅为正并跑赢同池，视为共振。从无到有为新共振，失去共振为退潮。连续共振中，上涨占比和超额涨幅同步改善为强化，任一回落为分化。</p>
+      <p>成交占比按两期末日都有成交额且行业已知的可比股计算，变化仅比较两个收盘日。新高统计收盘突破此前 20 个交易日收盘高点的只数，分母为完整样本数。缺少足够数据时留空。</p>
       <p>本期有效样本 {{ rotation.valid }} 只，其中 {{ rotation.classified }} 只有行业分类。每个行业至少 5 只可比且覆盖率达到 60% 才判定状态。结果只代表趋势候选池。</p>
       <p v-if="excluded.length">样本不足的行业包括{{ excluded.map(g => g.name).join('、') }}。</p>
     </details>
@@ -105,16 +113,21 @@ function direction(state: string) {
         </thead>
         <tbody>
           <tr v-for="g in visible" :key="g.name">
-            <th scope="row"><b>{{ g.name }}</b><span class="state" :class="direction(g.state)">{{ g.state }}</span><small class="mini">{{ g.count }} 只</small></th>
+            <th scope="row"><b>{{ g.name }}</b><span class="state" :class="direction(g.state)">{{ g.state }}</span><small class="mini">{{ g.count }} 只</small><small class="mini" v-if="g.high20_breakouts != null">新高 {{ g.high20_breakouts }}/{{ g.high20_count }}</small></th>
             <td>
               <span class="breadth"><span>{{ format(g.previous_up_pct,'%',false) }} →</span> {{ format(g.up_pct,'%',false) }}</span>
               <span v-if="g.up_pct != null" class="bar"><i :style="{width:g.up_pct+'%'}"></i></span>
               <small class="mini">变化 {{ format(g.breadth_change_pp,'pp') }}</small>
+              <small class="mini" v-if="g.amount_share_change_pp != null">成交 {{ format(g.amount_share_change_pp,'pp') }}</small>
             </td>
             <td class="breadth_change_pp" :class="tone(g.breadth_change_pp)">{{ format(g.breadth_change_pp,'pp') }}</td>
             <td class="median_pct"><b :class="tone(g.median_pct)">{{ format(g.median_pct) }}</b><small>前期 {{ format(g.previous_median_pct) }}</small><small class="mini">超额 {{ format(g.excess_pp,'pp') }}</small><small class="mini">变化 {{ format(g.excess_change_pp,'pp') }}</small></td>
             <td class="excess_pp">{{ format(g.excess_pp,'pp') }}<small>前期 {{ format(g.previous_excess_pp,'pp') }}</small></td>
             <td class="excess_change_pp" :class="tone(g.excess_change_pp)">{{ format(g.excess_change_pp,'pp') }}</td>
+            <td class="amount_share_change_pp" :title="g.amount_count != null ? '成交额可比 ' + g.amount_count + ' 只' : ''">
+              {{ format(g.amount_share_change_pp,'pp') }}<small v-if="g.amount_share_pct != null">本期 {{ format(g.amount_share_pct,'%',false) }}</small>
+            </td>
+            <td class="high20_breakouts">{{ g.high20_breakouts == null ? '—' : g.high20_breakouts + ' / ' + g.high20_count }}</td>
             <td class="count">{{ g.count }}<small>覆盖 {{ format(g.coverage_pct,'%',false) }}</small></td>
           </tr>
         </tbody>
@@ -157,8 +170,8 @@ small{display:block}
   .state{display:table;margin:3px 0 0}
   th:nth-child(2),td:nth-child(2){width:114px}
 }
-@media(max-width:970px){
-  .breadth_change_pp,.excess_pp,.count,.excess_change_pp{display:none}
+@media(max-width:1140px){
+  .breadth_change_pp,.excess_pp,.count,.excess_change_pp,.amount_share_change_pp,.high20_breakouts{display:none}
   .mini{display:block}
   .bar{margin-bottom:5px}
 }

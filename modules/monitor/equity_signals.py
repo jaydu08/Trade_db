@@ -4,7 +4,7 @@ from math import log, sqrt, fsum
 from statistics import median, mean
 from bisect import bisect_left, bisect_right
 
-TAGS = ('趋势启动','趋势回调','独立走强','独立走弱')
+TAGS = ('趋势启动','趋势回调','独立走强','独立走弱','启动观察','突破确认','回调转强','持续独强','趋势破坏','突破失败','放量滞涨','加速过热','行业退潮')
 
 
 def robust_path(prices, base):
@@ -85,7 +85,7 @@ def scan(data, rows):
             x=moves[s]
             z=residual(x,[leave_out(col,a) for col,a in zip(market,x)],
                        [leave_out(col,a) for col,a in zip(industry,x)])
-        r.update(residual_z=round(z,2) if z is not None else None,tags=tags)
+        r.update(relative_rank_change_pp=round(delta,2),residual_z=round(z,2) if z is not None else None,tags=tags)
         if pct('liquidity',r['liquidity'])<20 or not vol:
             continue
         if (rs>=80 and delta>=25 and change>0 and abs(r['prior_40s'])<=15
@@ -117,17 +117,35 @@ def recent(folder,data,history=20):
     current={r['symbol']:r for r in data['rows']}
     seen=defaultdict(list)
     observed=[]
+    previous={}
+    prior_risks={}
+    cooldown=defaultdict(set)
+    shown={}
+    covered=defaultdict(int)
     for day in prev:
         path=folder/'research'/m/f'{day}.{VERSION}.json.gz'
         if not path.is_file():
             continue
-        with gzip.open(path,'rt',encoding='utf8') as fp:
-            book=json.load(fp)
+        from modules.monitor.forward_book import _read
+        book=_read(path)
         old=book['data']
         if old['session_date']!=str(day) or old['market']!=m or book['version']!=VERSION:
             continue
         observed.append(str(day))
+        if day==prev[-1]:
+            prior_risks=old.get('public_follow',{})
+            previous=dict.fromkeys(old.get('observed',[]),[])
+        if day in prev[-5:]:
+            for s in set(old.get('observed',())):
+                covered[s]+=1
+        for group in ('items','jump','swing'):
+            for item in (book.get('publication') or {}).get(group,[]):
+                shown[item['symbol']]=str(day)
         for r in old.get('signals',[]):
+            if day==prev[-1] and r['symbol'] in previous:
+                previous[r['symbol']]=r['tags']
+            if day in prev[-5:]:
+                cooldown[r['symbol']].update(r['tags'])
             if r['symbol'] in current:
                 seen[r['symbol']].append((str(day),r['tags'],r['price']))
     records={}
@@ -135,4 +153,5 @@ def recent(folder,data,history=20):
         day,tags,price=items[-1]
         records[s]=dict(last_signal_date=day,last_tags=tags,signal_sessions=len(items),
                         since_last_signal_pct=round(100*(current[s]['prices'][-1]/price-1),2))
-    return dict(prior_sessions=observed,lookback_sessions=history,by_symbol=records)
+    return dict(prior_sessions=observed,lookback_sessions=history,by_symbol=records,previous=previous,
+                shown=shown,prior_risks=prior_risks,complete_5s=sorted(s for s,n in covered.items() if n==5),cooldown={s:sorted(t) for s,t in cooldown.items()})
