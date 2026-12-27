@@ -16,14 +16,15 @@ from zoneinfo import ZoneInfo
 import requests
 
 from modules.monitor.equity_signals import robust_path, scan
-from modules.ingestion.tencent_quote import fetch_quotes, quote_code
+from modules.ingestion.tencent_quote import fetch_quotes, quote_code, volume_multiplier
 from modules.market_sessions import us_ticker
 from modules.market_sessions import us_last_completed, us_is_session, us_close_at, HK_HALF_DAYS
 from scripts.agent_market_calendar import closed_reason
 
 BJT = ZoneInfo("Asia/Shanghai")
 TIERS = {"CN": (3000,800,200,100), "HK": (3000,800,200,100), "US": (2000,500,100,30)}
-VERSION = "slow-5"
+VERSION = "slow-6"
+REVISION = "units-cash-1"
 FLOORS = ((4,10),(7,15),(10,20),(12,25))
 
 
@@ -109,7 +110,7 @@ def history(m, s):
         p, v = float(row[2]), float(row[5])
         if d in out or not (math.isfinite(p) and math.isfinite(v) and p > 0 and v >= 0):
             raise ValueError('bad daily bar')
-        out[d] = (p,v*(100 if m=='CN' else 1))
+        out[d] = (p,v*volume_multiplier(code,m))
     return out
 
 
@@ -147,6 +148,36 @@ def extend(old, quote, market, end):
     return old['prices'][1:]+[quote['price']],old['volume'][1:]+[quote['volume']]
 
 
+def normalize_history(root,data):
+    """Re-read STAR bars on migration. Do not assume a uniform error in a rolling cache."""
+    if data.get('volume_schema')=='shares-v2':
+        return
+    if data['market']=='CN':
+        from modules.ingestion.session_amounts import lookup, same_close
+        end=date.fromisoformat(data['session_date'])
+        days=sessions('CN',end,60)
+        star=[r for r in data['rows'] if volume_multiplier(quote_code(r['symbol'],'CN'),'CN')==1]
+        quotes=lookup(root,'CN',days[-30:],{r['symbol'] for r in star})
+        verified=[]
+        for r in star:
+            s=r['symbol']
+            time.sleep(.5)
+            raw=history('CN',s)
+            shares=[]
+            for day,price in zip(days,r['prices'],strict=True):
+                close,volume=raw.get(day,(None,None))
+                if not same_close(close,price) or not volume or volume<0:
+                    raise ValueError(f'incomplete STAR migration: {s} {day}')
+                q=quotes.get((s,str(day)))
+                if q and same_close(q[0],price) and not .6<volume*price/q[1]<1.6:
+                    raise ValueError(f'inconsistent STAR volume: {s} {day}')
+                shares.append(volume)
+            verified.append((r,shares))
+        for row,volumes in verified:
+            row['volume']=volumes
+    data['volume_schema']='shares-v2'
+
+
 def gather(root,m,end,previous=None):
     symbols, sectors = universe(root,m,end)
     pool = [s for s in symbols if equity(s,symbols[s],m)]
@@ -170,7 +201,9 @@ def gather(root,m,end,previous=None):
     days = sessions(m,end,60)
     prior={}
     if previous and previous['market']==m and previous['session_date']==str(days[-2]):
-        prior={r['symbol']:r for r in previous['rows']}
+        prior={r['symbol']:r for r in previous['rows']
+               if m!='CN' or previous.get('volume_schema')=='shares-v2'
+               or volume_multiplier(quote_code(r['symbol'],m),m)!=1}
     unavailable=threading.Event()
     def get(s):
         try:
@@ -203,7 +236,7 @@ def gather(root,m,end,previous=None):
             counts[reason]+=1
             if row:
                 data.append(row)
-    return dict(market=m,session_date=str(end),counts=dict(counts),rows=data)
+    return dict(market=m,session_date=str(end),counts=dict(counts),rows=data,volume_schema='shares-v2')
 
 
 def percentile(values, x):

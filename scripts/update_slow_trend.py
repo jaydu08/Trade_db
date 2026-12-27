@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 load_dotenv(ROOT/'.env')
-from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint, VERSION
+from modules.monitor.slow_trend import BJT, TIERS, gather, rank, endpoint, VERSION, REVISION, normalize_history
 from modules.ingestion.institutional_factor import get_institutional_change_map
 
 
@@ -65,9 +65,11 @@ def update(folder,m):
     cache=folder/f'{m}.history.json'
     previous=json.loads(cache.read_text()) if cache.exists() else None
     if previous and previous['market']==m and previous['session_date']==str(end):
+        normalize_history(ROOT,previous)
         data=previous
     else:
         data=gather(ROOT,m,end,previous)
+    data['methods_revision']=REVISION
     from modules.ingestion.listed_sectors import enrich, freeze_classifications
     enrich(folder,data,end)
     freeze_classifications(folder,data,end)
@@ -89,8 +91,8 @@ def update(folder,m):
     # Existing items carry dated public filings; missing items never earn a bonus.
     carry={}
     if (existing.get('market')==m and existing.get('session_date')==str(end)
-            and existing.get('version')=='slow-4'):
-        for row in existing.get('items',[])+existing.get('swing',[]):
+            and existing.get('version') in ('slow-4','slow-5')):
+        for row in existing.get('items',[])+existing.get('swing',[])+existing.get('jump',[]):
             if row.get('inst_used') and row.get('capital_signal_items'):
                 carry[row['symbol']]={'capital_signal':{'items':row['capital_signal_items'],
                                                        'score':row.get('capital_signal_score')}}
@@ -106,7 +108,7 @@ def update(folder,m):
     from modules.monitor.forward_book import freeze
     cached=cache.with_suffix('.tmp')
     # Avoid reparsing all company hints and past signals on every web request.
-    visible={k:data[k] for k in ('market','session_date','counts','rows','sector_map')}
+    visible={k:data[k] for k in ('market','session_date','counts','rows','sector_map','volume_schema','methods_revision')}
     cached.write_text(json.dumps(visible,ensure_ascii=False,allow_nan=False))
     cached.replace(cache)
     tmp=path.with_suffix('.tmp')

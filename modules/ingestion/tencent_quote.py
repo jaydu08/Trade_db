@@ -57,6 +57,14 @@ def _number(value):
         return None
 
 
+def volume_multiplier(code, market):
+    # Both fields[6] and unadjusted historical day[5] report STAR shares
+    # (including 689 CDRs). The other mainland stock series use 100-share lots.
+    if market != 'CN' or re.fullmatch(r'sh68[89][0-9]{3}',code):
+        return 1
+    return 100
+
+
 def parse_quotes(text: str, code_to_symbol: dict[str, str], market: str) -> dict[str, dict]:
     result = {}
     for code, raw in re.findall(r'v_([A-Za-z0-9_.-]+)="([^"\n]*)"', text):
@@ -82,9 +90,9 @@ def parse_quotes(text: str, code_to_symbol: dict[str, str], market: str) -> dict
             continue
         volume = _number(fields[6])
         amount = _number(fields[37])
-        # Mainland: hands and CNY 10,000; HK/US: shares and local currency.
+        # Mainland cash is quoted in CNY 10,000 irrespective of volume units.
         if market == 'CN':
-            volume = volume * 100 if volume is not None else None
+            volume = volume * volume_multiplier(code,market) if volume is not None else None
             amount = amount * 10000 if amount is not None else None
         symbol = code_to_symbol[code]
         cap = _number(fields[45]) if len(fields) > 45 else None
