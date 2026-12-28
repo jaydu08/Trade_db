@@ -138,6 +138,27 @@ class SectorRotation(unittest.TestCase):
         self.assertEqual(rows['能源']['high20_count'], 5)
         self.assertEqual(rows['能源']['high20_members'], [])
 
+    def test_interactive_window_high_and_sorted_gainers(self):
+        from modules.monitor.sector_rotation import sessions
+        panel, sectors = sample([0]*5,[2, 4, 4, 0, -1])
+        days=sessions('US',END,21)
+        for bars_ in panel.values():
+            for d in days:
+                bars_.setdefault(d,(100,))
+            bars_[days[0]]=(110,)
+        panel['A'][days[-2]]=(102,)
+        def read():
+            report=sector_rotation('US',panel,sectors,{'A':'Alpha'},END,7,interactive=True)
+            return next(g for g in report['groups'] if g['name']=='工业')
+        row=read()
+        self.assertEqual([x['symbol'] for x in row['gainers']],['B','C','A'])
+        self.assertEqual([x['change'] for x in row['gainers']],[4,4,2])
+        self.assertEqual(len(row['gainers']),row['up'])
+        self.assertEqual([x['symbol'] for x in row['high_members']],['B','C'])
+        del panel['B'][days[-2]]
+        self.assertIsNone(read()['high_breakouts'])
+        self.assertEqual(read()['up'],3)
+
     def test_only_same_members_change_breadth(self):
         panel,sectors = sample([-4,-2,0,1,1],[-2,1,2,3,4])
         sectors['L'] = sectors['A']

@@ -190,7 +190,7 @@ const profile = ref<SlowProfile>('steady')
 const signalFilter = ref('')
 const extraMetrics = ref(false)
 const rotationDays = ref(7)
-const rotationWindows = [3, 7, 14, 30]
+const rotationWindows = [3, 7, 14, 30, 60, 90]
 function selectProfile(key: SlowProfile) {
   profile.value = key
   signalFilter.value = ''

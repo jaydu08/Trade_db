@@ -4,7 +4,7 @@ Labels are frozen at the report cutoff. The prior window describes the same
 companies retrospectively and is not an earlier published ranking.
 """
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 from math import isfinite
 from statistics import median
 
@@ -91,7 +91,7 @@ def _group(label, values, total, current_mid, prior_mid):
                 excess_change_pp=delta)
 
 
-def sector_rotation(market, panel, sectors, names, end, days):
+def sector_rotation(market, panel, sectors, names, end, days, *, interactive=False):
     """Use the same local-session dates and signed returns for sectors and market."""
     if days < 1 or market not in ('CN','HK','US'):
         raise ValueError('invalid rotation window or market')
@@ -115,7 +115,13 @@ def sector_rotation(market, panel, sectors, names, end, days):
     sources=Counter()
     filled=Counter()
     highs=defaultdict(list)
-    history=sessions(market,end,21)
+    gainers=defaultdict(list)
+    if interactive:
+        history=[base+timedelta(days=i) for i in range((end-base).days+1)
+                 if trading(market,base+timedelta(days=i))]
+        result['high_sessions']=len(history)-1
+    else:
+        history=sessions(market,end,21)
     for symbol, series in panel.items():
         if end not in series or base not in series or not equity(symbol,names.get(symbol,''),market):
             continue
@@ -139,6 +145,8 @@ def sector_rotation(market, panel, sectors, names, end, days):
         previous.append(old)
         if sector:
             common[sector].append((move,old))
+            if interactive and move>0:
+                gainers[sector].append(dict(symbol=symbol,name=names.get(symbol) or None,change=move))
             # End-session turnover shares use only securities priced on both closes.
             if len(series[end])>1 and len(series[base])>1:
                 a,b=series[end][1],series[base][1]
@@ -147,7 +155,7 @@ def sector_rotation(market, panel, sectors, names, end, days):
                     for bar in (series[end],series[base]):
                         sources[bar[4] if len(bar)>4 else 'existing_panel']+=1
             p=[series[d][0] for d in history if d in series]
-            if len(p)==21 and all(p) and all(.52<y/x<1.9 for x,y in zip(p,p[1:])):
+            if len(p)==len(history) and len(p)>1 and all(p) and all(.52<y/x<1.9 for x,y in zip(p,p[1:])):
                 highs[sector].append(symbol if p[-1]>max(p[:-1]) else None)
     n = len(current)
     valid = result['valid']
@@ -167,10 +175,20 @@ def sector_rotation(market, panel, sectors, names, end, days):
         name=row['name']
         pairs=amounts[name]
         values=highs[name]
-        row.update(amount_count=len(pairs),amount_share_pct=None,amount_share_change_pp=None,
-                   high20_count=len(values),high20_breakouts=None)
-        if row['quality']!='ok':
+        prefix='high' if interactive else 'high20'
+        if interactive and days>=60 and row['missing_reason']=='low_sector_overlap':
+            # Descriptive subset only. Do not assign a directional state.
+            subset=_group(name,common[name],row['count'],mid,old_mid)
+            row.update({k:subset[k] for k in ('up','previous_up','up_pct','previous_up_pct',
+                       'median_pct','previous_median_pct','breadth_change_pp','excess_pp',
+                       'previous_excess_pp','excess_change_pp')},state='仅观察',quality='partial')
+        row.update(amount_count=len(pairs),amount_share_pct=None,amount_share_change_pp=None)
+        row[prefix+'_count']=len(values)
+        row[prefix+'_breakouts']=None
+        if row['state']=='样本不足':
             continue
+        if interactive:
+            row['gainers']=sorted(gainers[name],key=lambda x:(-x['change'],x['symbol']))
         if (len(pairs)>=5 and len(pairs)>=MIN_OVERLAP*row['count']
                 and amount_n>=max(10,MIN_OVERLAP*sum(map(len,common.values())))):
             share=100*sum(x for x,_ in pairs)/total_now
@@ -179,13 +197,17 @@ def sector_rotation(market, panel, sectors, names, end, days):
         if len(values)>=5 and len(values)>=MIN_OVERLAP*row['count']:
             members = [{'symbol': s, 'name': names.get(s) or None}
                        for s in sorted(v for v in values if v is not None)]
-            row.update(high20_breakouts=len(members), high20_members=members)
-    rows.sort(key=lambda r:(ORDER.index(r['state']), -abs(r['excess_change_pp'] or 0), -r['count'], r['name']))
+            row[prefix+'_breakouts']=len(members)
+            row[prefix+'_members']=members
+    rows.sort(key=lambda r:((ORDER+('仅观察',)).index(r['state']), -abs(r['excess_change_pp'] or 0), -r['count'], r['name']))
     usable = sum(r['quality']=='ok' for r in rows)
     reason = ('insufficient_matched_market' if n < MIN_MARKET else
               'no_comparable_sectors' if not usable else
               'low_market_overlap' if n/valid < MIN_OVERLAP else
               'partial_classification_or_overlap' if count < valid or n < valid or usable < len(rows) else None)
+    if interactive and not usable and any(r['state']=='仅观察' for r in rows):
+        usable=True
+        reason='low_sector_overlap'
     result.update(groups=rows, quality='missing' if not usable else 'partial' if reason else 'ok',
                   missing_reason=reason)
     return result

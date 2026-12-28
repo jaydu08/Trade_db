@@ -15,11 +15,14 @@ interface RotationRow {
   amount_share_pct?: number | null
   amount_share_change_pp?: number | null
   amount_count?: number
-  high20_members?: {symbol: string; name: string | null}[]
-  high20_count?: number
-  high20_breakouts?: number | null
+  gainers?: {symbol:string;name:string|null;change:number}[]
+  high_members?: {symbol: string; name: string | null}[]
+  high_count?: number
+  high_breakouts?: number | null
 }
 export interface SectorRotation {
+  window_days: number
+  detail?: SectorRotation
   session_date: string
   baseline_date: string | null
   previous_baseline_date: string | null
@@ -42,14 +45,18 @@ const columns = [
   { key: 'excess_pp', title: '相对同池' },
   { key: 'excess_change_pp', title: '超额变化' },
   { key: 'amount_share_change_pp', title: '成交占比变化' },
-  { key: 'high20_breakouts', title: '20 日新高' },
+  { key: 'high_breakouts', title: '日新高' },
   { key: 'count', title: '可比股数' },
 ] as const
 type SortKey = typeof columns[number]['key']
 const sortKey = ref<SortKey>()
 const descending = ref(true)
 const expanded = ref(false)
-const groups = computed(() => props.rotation?.groups || [])
+const detailed = ref(false)
+const hasDetail = computed(() => props.rotation?.detail?.groups.some(g => g.state !== '样本不足'))
+const current = computed(() => detailed.value && hasDetail.value ? props.rotation?.detail : props.rotation)
+const days = computed(() => props.rotation?.window_days ?? 7)
+const groups = computed(() => current.value?.groups || [])
 const excluded = computed(() => groups.value.filter(g => g.state === '样本不足'))
 const comparable = computed(() => {
   const rows = groups.value.filter(g => g.state !== '样本不足')
@@ -89,15 +96,20 @@ function direction(state: string) {
     <div class="scope">
       <b>{{ market }} · 行业轮动</b>
       <span v-if="rotation?.previous_baseline_date">{{ rotation.previous_baseline_date }} → {{ rotation.baseline_date }} → {{ rotation.session_date }}</span>
-      <span v-if="rotation?.matched != null">两期可比 {{ rotation.matched }} 只 · {{ comparable.length }} 个行业</span>
+      <span v-if="current?.matched != null">两期可比 {{ current.matched }} 只 · {{ comparable.length }} 个行业</span>
+      <button v-if="hasDetail" class="detail-toggle" :aria-pressed="detailed" @click="detailed=!detailed;expanded=false">
+        {{ detailed ? '返回行业' : '细分板块' }}
+      </button>
       <span v-if="failure">{{ failure }}</span>
     </div>
+    <p v-if="detailed && hasDetail" class="hint">{{ market.includes('A') || market==='CN' ? '按本地细分行业归类' : '按行业和公司简介关键词分组，属于业务线索' }}，仅统计可归类标的。</p>
+    <p v-if="comparable.some(g=>g.state==='仅观察')" class="hint">「仅观察」行业两期可比覆盖不足 60%，仅展示可比样本，不判断共振或退潮。</p>
     <details class="rules" v-if="rotation">
       <summary>如何看轮动？</summary>
       <p>比较相邻两段收盘收益，按当前行业分类，只用两期都有数据的同一批标的。上涨占比看有多少股票跟涨，相对同池看行业中位涨幅比同池中位涨幅高出多少。变化值按本期减前期计算，pp 表示百分点。</p>
       <p>过半上涨且行业中位涨幅为正并跑赢同池，视为共振。从无到有为新共振，失去共振为退潮。连续共振中，上涨占比和超额涨幅同步改善为强化，任一回落为分化。</p>
-      <p>成交占比按两期末日都有成交额且行业已知的可比股计算，变化仅比较两个收盘日。新高统计收盘突破此前 20 个交易日收盘高点的只数，分母为完整样本数。缺少足够数据时留空。</p>
-      <p>本期有效样本 {{ rotation.valid }} 只，其中 {{ rotation.classified }} 只有行业分类。每个行业至少 5 只可比且覆盖率达到 60% 才判定状态。结果只代表趋势候选池。</p>
+      <p>成交占比按两期末日都有成交额且行业已知的可比股计算，变化仅比较两个收盘日。周期按自然日回溯，休市向前取交易日。新高统计本期收盘严格高于从基准日至前一交易日所有收盘价的只数，分母为完整样本数。缺少足够数据时留空。</p>
+      <p>本期有效样本 {{ current?.valid }} 只，其中 {{ current?.classified }} 只有行业分类。悬停或点按上涨占比和新高数字可看名单。每个行业至少 5 只可比且覆盖率达到 60% 才判定状态。结果只代表趋势候选池。</p>
       <p v-if="excluded.length">样本不足的行业包括{{ excluded.map(g => g.name).join('、') }}。</p>
     </details>
     <p v-if="!visible.length" class="empty" role="status">{{ loading ? '正在读取行情…' : failure || (rotation ? '当前没有满足两期可比条件的行业' : '本期暂无行业轮动数据') }}</p>
@@ -109,15 +121,15 @@ function direction(state: string) {
             <th scope="col">上涨占比<small>前期 → 本期</small></th>
             <th v-for="col in columns" :key="col.key" scope="col" :class="col.key"
                 :aria-sort="sortKey !== col.key ? 'none' : descending ? 'descending' : 'ascending'">
-              <button @click="toggleOrder(col.key)">{{ col.title }}<span aria-hidden="true">{{ sortKey !== col.key ? '↕' : descending ? '↓' : '↑' }}</span></button>
+              <button @click="toggleOrder(col.key)">{{ col.key==='high_breakouts' ? days+' 日新高' : col.title }}<span aria-hidden="true">{{ sortKey !== col.key ? '↕' : descending ? '↓' : '↑' }}</span></button>
             </th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="g in visible" :key="g.name">
-            <th scope="row"><b>{{ g.name }}</b><span class="state" :class="direction(g.state)">{{ g.state }}</span><small class="mini">{{ g.count }} 只</small><small class="mini" v-if="g.high20_breakouts != null"><HighMembers :group="g" compact /></small></th>
+            <th scope="row"><b>{{ g.name }}</b><span class="state" :class="direction(g.state)">{{ g.state }}</span><small class="mini">{{ g.count }} 只</small><small class="mini" v-if="g.high_breakouts != null"><HighMembers :days="days" :group="g" compact /></small></th>
             <td>
-              <span class="breadth"><span>{{ format(g.previous_up_pct,'%',false) }} →</span> {{ format(g.up_pct,'%',false) }}</span>
+              <HighMembers :days="days" :group="g" rising><span class="breadth"><span>{{ format(g.previous_up_pct,'%',false) }} →</span> {{ format(g.up_pct,'%',false) }}</span></HighMembers>
               <span v-if="g.up_pct != null" class="bar"><i :style="{width:g.up_pct+'%'}"></i></span>
               <small class="mini">变化 {{ format(g.breadth_change_pp,'pp') }}</small>
               <small class="mini" v-if="g.amount_share_change_pp != null">成交 {{ format(g.amount_share_change_pp,'pp') }}</small>
@@ -129,7 +141,7 @@ function direction(state: string) {
             <td class="amount_share_change_pp" :title="g.amount_count != null ? '成交额可比 ' + g.amount_count + ' 只' : ''">
               {{ format(g.amount_share_change_pp,'pp') }}<small v-if="g.amount_share_pct != null">本期 {{ format(g.amount_share_pct,'%',false) }}</small>
             </td>
-            <td class="high20_breakouts"><HighMembers :group="g" /></td>
+            <td class="high_breakouts"><HighMembers :days="days" :group="g" /></td>
             <td class="count">{{ g.count }}<small>覆盖 {{ format(g.coverage_pct,'%',false) }}</small></td>
           </tr>
         </tbody>
@@ -144,6 +156,8 @@ function direction(state: string) {
 <style scoped>
 .rotation{color:var(--text);font-size:13px}
 .scope{display:flex;align-items:baseline;gap:6px 14px;flex-wrap:wrap;color:var(--text-secondary);font-size:12px}
+.detail-toggle{font:inherit;color:var(--accent);cursor:pointer;border:1px solid var(--border);border-radius:5px;padding:4px 9px;background:var(--surface)}
+.hint{font-size:12px;color:var(--text-secondary);margin:6px 0}
 .scope b{font-size:14px;color:var(--text)}
 .rules{margin:8px 0;line-height:1.65;color:var(--text-secondary)}
 .rules summary{cursor:pointer}
@@ -173,7 +187,7 @@ small{display:block}
   th:nth-child(2),td:nth-child(2){width:114px}
 }
 @media(max-width:1140px){
-  .breadth_change_pp,.excess_pp,.count,.excess_change_pp,.amount_share_change_pp,.high20_breakouts{display:none}
+  .breadth_change_pp,.excess_pp,.count,.excess_change_pp,.amount_share_change_pp,.high_breakouts{display:none}
   .mini{display:block}
   .bar{margin-bottom:5px}
 }

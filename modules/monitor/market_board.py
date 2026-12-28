@@ -116,7 +116,8 @@ def clean_tags(text):
 def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
     """One bounded read of public market columns. Never substitute ingestion date for US close."""
     lo=period_base(m,end,180)
-    start,stop=str(lo),str(end+timedelta(days=int(m=='US')))
+    earliest=min(lo,period_base(m,period_base(m,end,90),90))
+    start,stop=str(earliest),str(end+timedelta(days=int(m=='US')))
     panel=defaultdict(dict)
     seed=defaultdict(set)
     tags={}
@@ -132,7 +133,7 @@ def load_panel(root,m,end,*,cutoff=None,frozen_history=None,use_us_window=True):
                 day=(d if trading(m,d) else None) if history else archive_trading_day(m,d)
             except (TypeError,ValueError):
                 day=None
-            calendar[raw,history]=day if day and lo<=day<=end else None
+            calendar[raw,history]=day if day and earliest<=day<=end else None
         return calendar[raw,history]
     with closing(sqlite3.connect(f'file:{root}/data/ledger.db?mode=ro',uri=True,timeout=2)) as db:
         db.execute('BEGIN')
@@ -347,8 +348,14 @@ def board(root,m,days,limit,now):
             inputs=panel_view(root,m,end,load_panel(root,m,end))
             boards={n:close_board(root,m,end,n,200,inputs) for n in WINDOWS}
             from modules.monitor.sector_rotation import sector_rotation
-            for n in (3,7,14,30):
-                boards[n]['meta'][m]['rotation']=sector_rotation(m,inputs[0],inputs[4],inputs[2],end,n)
+            from modules.monitor.rotation_detail import detail_labels,member_names
+            display=member_names(root,m,inputs[0],inputs[2])
+            labels=detail_labels(root,m,end,inputs[4],inputs[0])
+            for n in (3,7,14,30,60,90):
+                rotation=sector_rotation(m,inputs[0],inputs[4],display,end,n,interactive=True)
+                if labels:
+                    rotation['detail']=sector_rotation(m,inputs[0],labels,display,end,n,interactive=True)
+                boards[n]['meta'][m]['rotation']=rotation
             if root == ROOT:
                 try:
                     cached_signals(m,boards)
