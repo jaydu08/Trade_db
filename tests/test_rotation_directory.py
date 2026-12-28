@@ -30,6 +30,8 @@ class BroadRotation(unittest.TestCase):
         row={'Listing Exchange':'Q','Symbol':'FOO','Test Issue':'N','ETF':'N',
              'Security Name':'Foo Common Stock'}
         self.assertIn('FOO',dict(us_equities([row])))
+        row['Security Name']='Foo Common Stock When Issued'
+        self.assertFalse(list(us_equities([row])))
         row['Security Name']='Warrants for Foo Common Stock'
         self.assertFalse(list(us_equities([row])))
         self.assertIsNone(instrument('US',item('NASDAQ','FOO',kind='fund',spec='closedend')))

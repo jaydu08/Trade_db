@@ -24,12 +24,16 @@ def hk_equities(records):
         yield s,dict(venue='HKEX',name=name,kind='stock',listing='HKEX')
 
 
+def pending_issue(name):
+    return bool(re.search(r'\bwhen[ -]issued\b',name or '',re.I))
+
+
 def us_equities(records):
     exchanges={'A':'AMEX','N':'NYSE','P':'NYSE Arca','Q':'NASDAQ','Z':'CBOE','V':'IEX'}
     for r in records:
         s,name=r['Symbol'],r['Security Name']
         venue=exchanges.get(r['Listing Exchange'])
-        if (not venue or r['ETF']!='N' or r['Test Issue']!='N' or
+        if (not venue or pending_issue(name) or r['ETF']!='N' or r['Test Issue']!='N' or
             not re.fullmatch(r'[A-Z]{1,5}(?:[.][AB])?',s or '') or
             not re.search(r'common (?:stock|shares)|ordinary shares|American Depositary',name,re.I) or
             re.search(r'\b(?:warrants?|units?|rights?|fund|preferred|notes|debentures?|trust certificates|ETN|ETF)\b',name,re.I)):
@@ -38,7 +42,7 @@ def us_equities(records):
                      listing='Nasdaq Trader')
 
 
-def listed(m):
+def listed(m, pending=None):
     if m=='HK':
         import openpyxl
         r=requests.get(HK_LIST,timeout=(4,18))
@@ -49,7 +53,10 @@ def listed(m):
     elif m=='US':
         r=requests.get(US_LIST,timeout=(4,18))
         r.raise_for_status()
-        rows=dict(us_equities(csv.DictReader(io.StringIO(r.text),delimiter='|')))
+        records=list(csv.DictReader(io.StringIO(r.text),delimiter='|'))
+        if pending is not None:
+            pending.update(t['Symbol'] for t in records if pending_issue(t.get('Security Name')))
+        rows=dict(us_equities(records))
     else:
         rows={}
         with requests.Session() as client:
@@ -72,7 +79,10 @@ def listed(m):
 
 
 def supplement(m,rows):
-    extra=listed(m)
+    pending=set()
+    extra=listed(m,pending)
+    for s in pending:
+        rows.pop(s,None)
     if m in ('US','HK'):
         # The exchange file includes suspended shares, but also closed-end funds.
         # Verify the specific listings without matching names or alternate venues.
@@ -108,7 +118,7 @@ def supplement(m,rows):
 def fill_cn(rows):
     from scripts.rotation_universe import ROOT, BASE, read, write, st, datetime
     from modules.ingestion.listed_sectors import _local_metadata
-    local,_,_=_local_metadata(ROOT/'data/meta.db','CN',st.endpoint('CN',datetime.now(st.BJT)))
+    local,sub,_=_local_metadata(ROOT/'data/meta.db','CN',st.endpoint('CN',datetime.now(st.BJT)))
     cache=BASE/'CN'/'industry-cache.json'
     out=read(cache)
     failures=0
@@ -134,3 +144,33 @@ def fill_cn(rows):
         if s in out and time.time()-out[s][1]<90*86400:
             x.update(sector=out[s][0],sector_source='Eastmoney f127')
     write(cache,out)
+    details=BASE/'CN'/'company-industries.json'
+    profiles=read(details)
+    failures=0
+    for s,x in rows.items():
+        if (s in local or x.get('sector')) and (s in sub or x.get('industry')):
+            continue
+        if (s not in profiles or time.time()-profiles[s][2]>30*86400) and failures<5:
+            time.sleep(.45)
+            venue={'BSE':'BJ','SZSE':'SZ','SSE':'SH'}[x['venue']]
+            try:
+                resp=requests.get('https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax',
+                                  params={'code':venue+s},timeout=5)
+                if resp.status_code in (403,429):
+                    failures=5
+                resp.raise_for_status()
+                row=resp.json()['jbzl'][0]
+                levels=(row.get('EM2016') or '').split('-')
+                if row['SECUCODE']==s+'.'+venue and len(levels)==3 and all(levels):
+                    profiles[s]=[levels[1],levels[2],time.time()]
+                    failures=0
+                else:
+                    failures+=1
+            except (ValueError,IndexError,TypeError,KeyError,requests.RequestException):
+                failures+=1
+        if s in profiles and time.time()-profiles[s][2]<90*86400:
+            if not x.get('sector') and s not in local:
+                x.update(sector=profiles[s][0],sector_source='Eastmoney EM2016')
+            if not x.get('industry'):
+                x.update(industry=profiles[s][1],industry_source='Eastmoney EM2016')
+    write(details,profiles)
