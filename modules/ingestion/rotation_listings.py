@@ -78,11 +78,17 @@ def listed(m, pending=None):
     return rows
 
 
+def remove_pending(rows,pending):
+    # Nasdaq display names can retain the old WI suffix after regular trading starts.
+    for s in pending:
+        if not rows.get(s,{}).get('day'):
+            rows.pop(s,None)
+
+
 def supplement(m,rows):
     pending=set()
     extra=listed(m,pending)
-    for s in pending:
-        rows.pop(s,None)
+    remove_pending(rows,pending)
     if m in ('US','HK'):
         # The exchange file includes suspended shares, but also closed-end funds.
         # Verify the specific listings without matching names or alternate venues.

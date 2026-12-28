@@ -36,6 +36,12 @@ class BroadRotation(unittest.TestCase):
         self.assertFalse(list(us_equities([row])))
         self.assertIsNone(instrument('US',item('NASDAQ','FOO',kind='fund',spec='closedend')))
 
+    def test_legacy_issue_label(self):
+        from modules.ingestion.rotation_listings import remove_pending
+        rows={'SNDK':{'day':'2026-12-24'},'AXMVV':{'day':None}}
+        remove_pending(rows,set(rows))
+        self.assertEqual(list(rows),['SNDK'])
+
     def test_same_close(self):
         end=date(2026,12,24)
         info=dict(venue='NASDAQ',day=str(end),close=100)
