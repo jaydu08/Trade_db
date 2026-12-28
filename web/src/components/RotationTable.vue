@@ -15,6 +15,7 @@ interface RotationRow {
   amount_share_pct?: number | null
   amount_share_change_pp?: number | null
   amount_count?: number
+  high20_members?: {symbol: string; name: string | null}[]
   high20_count?: number
   high20_breakouts?: number | null
 }
@@ -32,6 +33,7 @@ export interface SectorRotation {
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import HighMembers from './HighMembers.vue'
 
 const props = defineProps<{ rotation?: SectorRotation; market: string; loading: boolean; failure: string }>()
 const columns = [
@@ -113,7 +115,7 @@ function direction(state: string) {
         </thead>
         <tbody>
           <tr v-for="g in visible" :key="g.name">
-            <th scope="row"><b>{{ g.name }}</b><span class="state" :class="direction(g.state)">{{ g.state }}</span><small class="mini">{{ g.count }} 只</small><small class="mini" v-if="g.high20_breakouts != null">新高 {{ g.high20_breakouts }}/{{ g.high20_count }}</small></th>
+            <th scope="row"><b>{{ g.name }}</b><span class="state" :class="direction(g.state)">{{ g.state }}</span><small class="mini">{{ g.count }} 只</small><small class="mini" v-if="g.high20_breakouts != null"><HighMembers :group="g" compact /></small></th>
             <td>
               <span class="breadth"><span>{{ format(g.previous_up_pct,'%',false) }} →</span> {{ format(g.up_pct,'%',false) }}</span>
               <span v-if="g.up_pct != null" class="bar"><i :style="{width:g.up_pct+'%'}"></i></span>
@@ -127,7 +129,7 @@ function direction(state: string) {
             <td class="amount_share_change_pp" :title="g.amount_count != null ? '成交额可比 ' + g.amount_count + ' 只' : ''">
               {{ format(g.amount_share_change_pp,'pp') }}<small v-if="g.amount_share_pct != null">本期 {{ format(g.amount_share_pct,'%',false) }}</small>
             </td>
-            <td class="high20_breakouts">{{ g.high20_breakouts == null ? '—' : g.high20_breakouts + ' / ' + g.high20_count }}</td>
+            <td class="high20_breakouts"><HighMembers :group="g" /></td>
             <td class="count">{{ g.count }}<small>覆盖 {{ format(g.coverage_pct,'%',false) }}</small></td>
           </tr>
         </tbody>

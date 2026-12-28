@@ -123,6 +123,21 @@ def sample(before, now):
 
 
 class SectorRotation(unittest.TestCase):
+    def test_breakouts_exclude_ties_and_short_history(self):
+        from modules.monitor.sector_rotation import sessions
+        panel, sectors = sample([0]*5, [1, 0, -1, 3, 4])
+        for sym, bars_ in panel.items():
+            for d in sessions('US', END, 21):
+                bars_.setdefault(d, (100,))
+        del panel['F'][sessions('US', END, 21)[0]]
+        result = sector_rotation('US', panel, sectors, {'A':'Alpha'}, END, 7)
+        rows = {r['name']: r for r in result['groups']}
+        self.assertEqual(rows['工业']['high20_breakouts'], 3)
+        self.assertEqual([r['symbol'] for r in rows['工业']['high20_members']], ['A','D','E'])
+        self.assertEqual(rows['工业']['high20_members'][0]['name'], 'Alpha')
+        self.assertEqual(rows['能源']['high20_count'], 5)
+        self.assertEqual(rows['能源']['high20_members'], [])
+
     def test_only_same_members_change_breadth(self):
         panel,sectors = sample([-4,-2,0,1,1],[-2,1,2,3,4])
         sectors['L'] = sectors['A']

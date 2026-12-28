@@ -148,7 +148,7 @@ def sector_rotation(market, panel, sectors, names, end, days):
                         sources[bar[4] if len(bar)>4 else 'existing_panel']+=1
             p=[series[d][0] for d in history if d in series]
             if len(p)==21 and all(p) and all(.52<y/x<1.9 for x,y in zip(p,p[1:])):
-                highs[sector].append(p[-1]>max(p[:-1]))
+                highs[sector].append(symbol if p[-1]>max(p[:-1]) else None)
     n = len(current)
     valid = result['valid']
     count = sum(totals.values())
@@ -177,7 +177,9 @@ def sector_rotation(market, panel, sectors, names, end, days):
             old=100*sum(y for _,y in pairs)/total_then
             row.update(amount_share_pct=round(share,2),amount_share_change_pp=round(share-old,2))
         if len(values)>=5 and len(values)>=MIN_OVERLAP*row['count']:
-            row['high20_breakouts']=sum(values)
+            members = [{'symbol': s, 'name': names.get(s) or None}
+                       for s in sorted(v for v in values if v is not None)]
+            row.update(high20_breakouts=len(members), high20_members=members)
     rows.sort(key=lambda r:(ORDER.index(r['state']), -abs(r['excess_change_pp'] or 0), -r['count'], r['name']))
     usable = sum(r['quality']=='ok' for r in rows)
     reason = ('insufficient_matched_market' if n < MIN_MARKET else
