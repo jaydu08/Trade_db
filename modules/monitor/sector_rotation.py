@@ -91,7 +91,7 @@ def _group(label, values, total, current_mid, prior_mid):
                 excess_change_pp=delta)
 
 
-def sector_rotation(market, panel, sectors, names, end, days, *, interactive=False):
+def sector_rotation(market, panel, sectors, names, end, days, *, interactive=False, universe=None):
     """Use the same local-session dates and signed returns for sectors and market."""
     if days < 1 or market not in ('CN','HK','US'):
         raise ValueError('invalid rotation window or market')
@@ -122,8 +122,14 @@ def sector_rotation(market, panel, sectors, names, end, days, *, interactive=Fal
         result['high_sessions']=len(history)-1
     else:
         history=sessions(market,end,21)
+    if universe is not None:
+        for symbol in universe:
+            label=_label(sectors.get(symbol),end)
+            if label:
+                totals[label]+=1
+    current_classified=0
     for symbol, series in panel.items():
-        if end not in series or base not in series or not equity(symbol,names.get(symbol,''),market):
+        if end not in series or base not in series or (universe is None and not equity(symbol,names.get(symbol,''),market)):
             continue
         dates = sorted(d for d in series if prior < d <= end)
         move = _move(series,base,end,dates)
@@ -132,7 +138,9 @@ def sector_rotation(market, panel, sectors, names, end, days, *, interactive=Fal
         result['valid'] += 1
         sector = _label(sectors.get(symbol),end)
         if sector:
-            totals[sector] += 1
+            current_classified+=1
+            if universe is None:
+                totals[sector] += 1
         old = _move(series,prior,base,dates)
         if old is None:
             continue
@@ -159,7 +167,7 @@ def sector_rotation(market, panel, sectors, names, end, days, *, interactive=Fal
                 highs[sector].append(symbol if p[-1]>max(p[:-1]) else None)
     n = len(current)
     valid = result['valid']
-    count = sum(totals.values())
+    count = current_classified
     result.update(classified=count, supplemented_by_source=dict(filled), matched=n, matched_pct=round(100*n/valid,1) if valid else None)
     mid, old_mid = (median(current),median(previous)) if n >= MIN_MARKET else (None,None)
     if mid is not None:
@@ -176,7 +184,7 @@ def sector_rotation(market, panel, sectors, names, end, days, *, interactive=Fal
         pairs=amounts[name]
         values=highs[name]
         prefix='high' if interactive else 'high20'
-        if interactive and days>=60 and row['missing_reason']=='low_sector_overlap':
+        if interactive and (days>=60 or universe is not None) and row['missing_reason']=='low_sector_overlap':
             # Descriptive subset only. Do not assign a directional state.
             subset=_group(name,common[name],row['count'],mid,old_mid)
             row.update({k:subset[k] for k in ('up','previous_up','up_pct','previous_up_pct',
@@ -208,6 +216,10 @@ def sector_rotation(market, panel, sectors, names, end, days, *, interactive=Fal
     if interactive and not usable and any(r['state']=='仅观察' for r in rows):
         usable=True
         reason='low_sector_overlap'
+    if universe is not None:
+        result.update(universe_count=len(universe), assigned=sum(totals.values()))
+        if n<len(universe):
+            reason=reason or 'partial_directory'
     result.update(groups=rows, quality='missing' if not usable else 'partial' if reason else 'ok',
                   missing_reason=reason)
     return result

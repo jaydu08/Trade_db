@@ -1,0 +1,12 @@
+[Unit]
+Description=Trade_db market rotation HK
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:48:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 20:25:00 Asia/Shanghai
+OnCalendar=*-*-* 02:00:00 Asia/Shanghai
+Persistent=true
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

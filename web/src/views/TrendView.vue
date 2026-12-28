@@ -190,6 +190,7 @@ const profile = ref<SlowProfile>('steady')
 const signalFilter = ref('')
 const extraMetrics = ref(false)
 const rotationDays = ref(7)
+const broad = ref(true)
 const rotationWindows = [3, 7, 14, 30, 60, 90]
 function selectProfile(key: SlowProfile) {
   profile.value = key
@@ -315,6 +316,7 @@ function makeCacheKey(
   market: string = activeMarket.value,
   days: number = activeDays.value,
 ): string {
+  if (mode === 'rotation' && broad.value) return `wide:${market}:${rotationDays.value}`
   if (mode === 'rotation') return `hot:${market}:${rotationDays.value}:false`
   return mode === 'hot' ? `${mode}:${market}:${days}:${live.value}` : `${mode}:${market}`
 }
@@ -414,7 +416,7 @@ async function fetchTrend(force = false) {
     let endpoint = live.value ? '/trend' : '/trend/close'
     const params: Record<string, number | string> = { limit: 100, market, refresh_prices: 1, force_refresh: force ? 1 : 0 }
     if (mode === 'rotation') {
-      endpoint = '/trend/close'
+      endpoint = broad.value ? '/trend/rotation' : '/trend/close'
       params.days = rotationDays.value
     } else if (mode === 'hot') {
       params.days = days
@@ -559,7 +561,7 @@ const pagedItems = computed<TrendItem[]>(() => {
 })
 
 // A single click can change both mode and period. Fetch once per settled query.
-watch([activeMarket, activeMode, activeDays, rotationDays, live], () => {
+watch([activeMarket, activeMode, activeDays, rotationDays, broad, live], () => {
   if (activeMode.value !== 'slow') selectProfile('steady')
   resetTableState()
   fetchTrend()
@@ -729,6 +731,10 @@ function handleSortChange(payload: any) {
         </div>
         <button class="switch" @click="live=!live">{{ live ? '盘中参考 · 切回收盘' : '收盘榜 · 查看盘中' }}</button>
       </template>
+      <div v-if="activeMode==='rotation'" class="days-group">
+        <button class="days-btn" :class="{active:broad}" @click="broad=true">全市场</button>
+        <button class="days-btn" :class="{active:!broad}" @click="broad=false">候选池</button>
+      </div>
       <div v-if="activeMode==='rotation'" class="days-group" role="group" aria-label="轮动周期">
         <button v-for="d in rotationWindows" :key="d" class="days-btn" :class="{active: rotationDays===d}" @click="rotationDays=d">{{ d }}天</button>
       </div>

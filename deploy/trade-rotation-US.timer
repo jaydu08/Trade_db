@@ -1,0 +1,12 @@
+[Unit]
+Description=Trade_db market rotation US
+
+[Timer]
+OnCalendar=Tue..Sat *-*-* 05:25:00 Asia/Shanghai
+OnCalendar=Tue..Sat *-*-* 08:06:00 Asia/Shanghai
+OnCalendar=*-*-* 12:10:00 Asia/Shanghai
+Persistent=true
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

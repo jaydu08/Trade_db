@@ -1,0 +1,14 @@
+[Unit]
+Description=Trade_db market rotation US
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/Trade_db
+ExecStart=/root/.pyenv/versions/3.12.12/bin/python3 /root/Trade_db/scripts/rotation_universe.py US 8400 sina
+TimeoutStartSec=9100
+MemoryMax=275M
+Nice=17
+Environment=OPENBLAS_NUM_THREADS=1
+UMask=0077
+NoNewPrivileges=true

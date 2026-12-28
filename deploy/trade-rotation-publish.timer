@@ -1,0 +1,10 @@
+[Unit]
+Description=Trade_db market rotation publish
+
+[Timer]
+OnCalendar=*-*-* *:03/8:00 Asia/Shanghai
+Persistent=true
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

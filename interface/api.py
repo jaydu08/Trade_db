@@ -1267,6 +1267,30 @@ def get_trend(
     return {"days": days, "limit": limit, "market": market_filter, "markets": result}
 
 
+@app.get("/api/trend/rotation")
+def get_rotation_market(market: str, request: Request, days: int = 7,
+                        user: UserContext = Depends(get_current_user)):
+    from modules.monitor.market_board import ROOT, VENUES, BJT, endpoint
+    from fastapi.responses import Response
+    import gzip
+    import json
+    if market not in VENUES or days not in (3,7,14,30,60,90):
+        raise HTTPException(status_code=400, detail="invalid market or period")
+    path = ROOT/'data/market_evidence/rotation'/market/f'board-{days}.json'
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        raise HTTPException(status_code=503, detail="rotation not published yet")
+    data['expected'] = str(endpoint(market,dt.datetime.now(BJT)))
+    body = json.dumps({'meta':{market:{'rotation':data}}},ensure_ascii=False,
+                      separators=(',',':'),allow_nan=False).encode()
+    headers={'Cache-Control':'private, no-store','Vary':'Accept-Encoding'}
+    if 'gzip' in request.headers.get('accept-encoding','').lower().split(', '):
+        headers['Content-Encoding']='gzip'
+        body=gzip.compress(body,compresslevel=2)
+    return Response(body,media_type='application/json',headers=headers)
+
+
 @app.get("/api/trend/close")
 def get_close_trend(market: str, days: int = 7, limit: int = Query(default=100, ge=10, le=200),
                     user: UserContext = Depends(get_current_user)):
